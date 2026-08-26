@@ -496,6 +496,9 @@ enum llm_kv {
     LLM_KV_DECISION_LABELS,
 
     LLM_KV_TARGET_LAYERS,
+    LLM_KV_LOG_SNR_CONDITIONING,
+    LLM_KV_MIN_LOG_SNR,
+    LLM_KV_MAX_LOG_SNR,
     LLM_KV_TARGET_HIDDEN_SIZE,
     LLM_KV_DFLASH_BLOCK_SIZE,
     LLM_KV_DFLASH_CONV_KERNEL_SIZE,
@@ -928,10 +931,8 @@ enum llm_tensor {
     LLM_TENSOR_DSPARK_MARKOV_CTX_NORM,
     LLM_TENSOR_ENGRAM_KV,
     LLM_TENSOR_ENGRAM_GATE,
-    LLM_TENSOR_ENGRAM_KV_B,          // hy_v4_flash: bias on the fused key/value projections
-    LLM_TENSOR_ENGRAM_LOOKUP_NORM,   // hy_v4_flash: per-head RMSNorm of the looked-up rows
-    LLM_TENSOR_ENGRAM_PRE_GAMMA,     // hy_v4_flash: scales the normed value before the gate
-    LLM_TENSOR_ENGRAM_HC_SCALE,      // hy_v4_flash: per-hc per-channel additive gate offset
+    LLM_TENSOR_DSPARK_LOG_SNR_FC1,
+    LLM_TENSOR_DSPARK_LOG_SNR_FC2,
     LLM_TENSOR_DFLASH_ATTN_CONV_BASE,
     LLM_TENSOR_DFLASH_ATTN_CONV_PROJ,
     LLM_TENSOR_DFLASH_FFN_CONV_BASE,
