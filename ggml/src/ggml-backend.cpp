@@ -2309,6 +2309,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
             }
+            ggml_backend_sched_copy_input(sched, split, input);
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
         if (host_read_pending) {
