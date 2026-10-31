@@ -55,19 +55,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
             int64_t              conv_channels,
             int                  il);
 
-    ggml_tensor * build_kda_conv1d(
-            llm_graph_input_rs * inp,
-            ggml_tensor *        conv_states_all,
-            ggml_tensor *        conv_states_seq,
-            int64_t              qkv,
-            ggml_tensor *        x_proj,
-            ggml_tensor *        conv_w,
-            int64_t              d_conv,
-            int64_t              head_dim,
-            int64_t              n_heads,
-            int64_t              n_seq_tokens,
-            int64_t              n_seqs,
-            int                  il);
+    // I32 [Kw] = {Kw-1, ..., 0} rollback slot of each conv window, shared by every layer of the graph
+    ggml_tensor * rs_slot_rev = nullptr;
 
     // run delta-net attention and write the new recurrent state(s) back to ssm_states_all
     // s: (head_v_dim, head_v_dim, num_v_heads, n_seqs); returns output: (head_v_dim, num_v_heads, n_seq_tokens, n_seqs)
