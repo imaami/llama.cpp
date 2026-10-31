@@ -2741,20 +2741,22 @@ private:
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
-        // the buffers of an evicted checkpoint go to the new one: a fresh vector is zero-filled by resize()
-        std::vector<uint8_t> spare_tgt;
-        std::vector<uint8_t> spare_dft;
-        const auto keep_spare = [&](const std::shared_ptr<common_prompt_checkpoint> & ckpt) {
-            if (!ckpt.unique()) {
-                return;
+        // the buffers of an evicted checkpoint go to the new one, whose pages are then already faulted in
+        // the prompt cache may still share an evicted checkpoint: only an unshared one gives up its buffers
+        common_state_data spare_tgt;
+        common_state_data spare_dft;
+        const auto keep_spare = [&](const std::shared_ptr<const common_prompt_checkpoint> & ckpt) {
+            if (ckpt.use_count() == 1) {
+                // created non-const by make_shared, and nothing else refers to it
+                auto & owned = const_cast<common_prompt_checkpoint &>(*ckpt);
+                spare_tgt = std::move(owned.data_tgt);
+                spare_dft = std::move(owned.data_dft);
             }
-            spare_tgt = std::move(ckpt->data_tgt);
-            spare_dft = std::move(ckpt->data_dft);
         };
 
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
         // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
-        {
+        if (slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints) {
             const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
 
             int64_t next = n_tokens_new;
