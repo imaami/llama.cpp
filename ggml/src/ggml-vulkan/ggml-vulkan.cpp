@@ -9939,7 +9939,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint64_t v_nel = (uint64_t)HSV * nev2 * KV * (kv_rows ? neq3 : nev3);
     const uint64_t k_sz = k_nel * kv_scratch_ts;
     const uint64_t v_sz = v_nel * kv_scratch_ts;
-    const uint64_t v_scratch_offset = ROUNDUP_POW2(k_sz, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
+    const uint64_t v_scratch_offset = ggml_vk_scratch_offset(ctx->device, k_sz);
     // K and V share one scratch buffer, so the sum must fit in one allocation
     const uint64_t dequant_kv_sz = v_scratch_offset + v_sz;
     const bool copy_dense_kv = kv_raw_strided && !kv_rows;
@@ -9963,7 +9963,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                 // Intel Xe1 regresses, see PR 25494
                                 (ctx->device->vendor_id != VK_VENDOR_ID_INTEL || xe_fa_rows_prefill ||
                                  (ctx->device->coopmat_support && ctx->device->architecture != vk_device_architecture::INTEL_XE1)) &&
-                                (!ctx->device->coopmat2 || cm2_dequant_kv || rows_compact);
+                                (!ctx->device->coopmat2 || cm2_dequant_kv || rows_compact) &&
+                                (kv_rows || ggml_vk_scratch_available(ctx, dst));
     const bool use_kv_rows = kv_rows && !use_dequant_kv;
     const bool compact_kv = kv_rows && use_dequant_kv;
     // RDNA4 direct flip is slower on the head-major scratch
