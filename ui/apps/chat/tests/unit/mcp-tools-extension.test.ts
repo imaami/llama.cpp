@@ -182,7 +182,7 @@ describe('MCP tool provider', () => {
 		]);
 	});
 
-	it('runs a call through mcpStore and hands back its text', async () => {
+	it('preserves the error flag and text of a call run through mcpStore', async () => {
 		const executeTool = vi
 			.spyOn(mcpStore, 'executeTool')
 			.mockResolvedValue({ content: 'found it', isError: true });
@@ -196,7 +196,7 @@ describe('MCP tool provider', () => {
 			{ function: { arguments: '{"query":"llama"}', name: 'search' }, id: 'call_0' },
 			signal
 		);
-		expect(result).toEqual({ content: 'found it', isError: false });
+		expect(result).toEqual({ content: 'found it', isError: true });
 	});
 
 	it('fails the call of a tool no connected server has', async () => {

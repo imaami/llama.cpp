@@ -198,6 +198,12 @@ export function policyEnabledServerIds(): string[] {
 		.map((server) => server.id);
 }
 
+function browserToolServer(name: string): string | undefined {
+	const id = mcpStore.getToolServer(name);
+
+	return id !== undefined && policyEnabledServerIds().includes(id) ? id : undefined;
+}
+
 /** Enable all tools belonging to a specific MCP server */
 export function enableAllToolsForServer(serverId: string): void {
 	const connection = mcpStore.getConnections().get(serverId);
@@ -241,21 +247,14 @@ const toolProvider: ToolProvider = {
 	async execute(call, { signal }) {
 		// a name both offer is the browser server's, its tool is the one listed first, unless
 		// that server is switched off: then the tool the model was given is llama-server's
-		const browserServerId = mcpStore.getToolServer(call.name);
-		const runsInBrowser =
-			browserServerId !== undefined && policyEnabledServerIds().includes(browserServerId);
-
-		if (!runsInBrowser && isLlamaServerMcpTool(call.name)) {
+		if (browserToolServer(call.name) === undefined && isLlamaServerMcpTool(call.name)) {
 			return executeLlamaServerMcpTool(call.name, call.arguments, signal);
 		}
 
-		const result = await mcpStore.executeTool(
+		return mcpStore.executeTool(
 			{ function: { arguments: call.arguments, name: call.name }, id: call.id },
 			signal
 		);
-
-		// a result the server marks as an error still goes to the model as a normal result
-		return { content: result.content, isError: false };
 	},
 	groupIcon: (serverId) => mcpStore.getServerFavicon(serverId),
 	groupIdentity: McpToolGroupIdentity,
@@ -268,6 +267,7 @@ const toolProvider: ToolProvider = {
 					.filter((server) => !server.enabled && server.url.trim())
 					.map((server) => ({ groupId: server.id, label: mcpStore.getServerLabel(server) }))
 			: [],
+	parallelGroup: browserToolServer,
 	/**
 	 * Initialize every settings-enabled server. The tools store filters by the
 	 * policy afterwards, so switching policies never re-initializes connections.

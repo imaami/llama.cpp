@@ -8,6 +8,7 @@ export const SETTINGS_KEYS = {
 	AGENTIC_AUTO_COMPACT: 'agenticAutoCompact',
 	AGENTIC_AUTO_COMPACT_BUDGET_PERCENT: 'agenticAutoCompactBudgetPercent',
 	AGENTIC_MAX_TURNS: 'agenticMaxTurns',
+	AGENTIC_PARALLEL_TOOL_CALLS: 'agenticParallelToolCalls',
 	ALWAYS_SHOW_MESSAGE_STATS: 'alwaysShowMessageStats',
 	API_KEY: 'apiKey',
 	BACKEND_SAMPLING: 'backend_sampling',

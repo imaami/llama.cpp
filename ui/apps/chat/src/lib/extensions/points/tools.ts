@@ -86,6 +86,8 @@ export interface ToolProvider {
 	label?: string;
 	/** Run one tool call. Throws when the call fails. */
 	execute(call: ToolProviderCall, context: ToolProviderContext): Promise<ToolExecutionResult>;
+	/** Calls with distinct groups may run concurrently. An ungrouped call runs alone. */
+	parallelGroup?(name: string): string | undefined;
 	/** Turn on a group listed by {@link offGroups}, so its tools come on offer. */
 	enableGroup?(groupId: string): Promise<void>;
 	/** Groups set up but switched off, so they offer no tools: listed with their switch off. */
