@@ -2377,7 +2377,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
             }
-            ggml_backend_sched_copy_input(sched, split, input);
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
         if (host_read_pending) {

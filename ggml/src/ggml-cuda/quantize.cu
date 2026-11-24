@@ -104,7 +104,7 @@ static __device__ __forceinline__ void nvfp4_native_scale_error(
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
 
 // layout (ggml_cuda_q8_1_layout):
-//   AOS      plain block_q8_1, float input sum in ds.y
+//   AOS      plain block_q8_1, dequantized sum in ds.y
 //   SOA_ISUM warp-transposed layout (ggml_cuda_ptq1_q8_word) with the exact integer sum of the
 //            quantized values bit-cast into ds.y; the 1-column PTQ1_0 vec-dot folds the digit bias
 //            {0,1,2} -> {-1,0,+1} into one subtraction per 32-block instead of a SIMD byte
@@ -155,7 +155,64 @@ static __global__ void quantize_q8_1(
     const float  d = amax / 127.0f;
     const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
 
-    const int sum = warp_reduce_sum<QK8_1, true>((int) q);
+    if constexpr (layout == GGML_CUDA_Q8_1_PT) {
+        const int64_t row_cont = (i3*ne2.z + i2) * ne1 + i1;
+        char * ycol = (char *) vy + row_cont * (ne0 * 9 / 8); // same row stride as block_q8_1
+        const int64_t nblk = ne0 / QK_PTQ1_0;
+        const int64_t kb   = i0 / QK_PTQ1_0;
+        const int     e    = i0 % QK_PTQ1_0;
+        ycol[((e / 16)*nblk + kb) * 16 + (e % 16)] = q;
+
+        int isum = q;
+        isum = warp_reduce_sum<QK8_1>(isum);
+
+        if (iqs > 0) {
+            return;
+        }
+
+        // |isum| <= 32*127 fits int16; keep the raw bits in the half slot (read back with __half_as_short).
+        half2 * ds = (half2 *) (ycol + 8*nblk*16) + kb*4 + e / QK8_1;
+        *ds = make_half2(__float2half(d), __short_as_half((short) isum));
+        return;
+    }
+    if constexpr (layout == GGML_CUDA_Q8_1_PQ2) {
+        const int64_t row_cont = (i3*ne2.z + i2) * ne1 + i1;
+        char * ycol = (char *) vy + row_cont * (ne0 * 9 / 8); // same row stride as block_q8_1
+        const int64_t kb = i0 / QK8_1;
+        const int     e  = i0 % QK8_1;
+        // inside each 16-element group position (e % 4)*4 + (e % 16)/4 holds element e
+        ((int8_t *) ycol)[kb*QK8_1 + (e / 16)*16 + (e % 4)*4 + (e % 16)/4] = q;
+
+        int isum = q;
+        isum = warp_reduce_sum<QK8_1>(isum);
+
+        if (iqs > 0) {
+            return;
+        }
+
+        // |isum| <= 32*127 fits int16; keep the raw bits in the half slot.
+        half2 * ds = (half2 *) (ycol + ne0) + kb;
+        *ds = make_half2(__float2half(d), __short_as_half((short) isum));
+        return;
+    }
+    if constexpr (layout == GGML_CUDA_Q8_1_SOA_ISUM) {
+        // Warp-transposed layout (see ggml_cuda_ptq1_q8_word); ne0 is padded to GGML_CUDA_PTQ1_K_PAD.
+        int isum = q;
+        isum = warp_reduce_sum<QK8_1>(isum);
+        int32_t *     yw       = (int32_t *) vy;
+        const int64_t col      = i_cont / ne0;
+        const int64_t col_base = col * (ne0 / QK8_1) * (int64_t) (sizeof(block_q8_1) / 4);
+        const int     ib_col   = (int) (i0 / QK8_1);
+        ((int8_t *) (yw + col_base + ggml_cuda_ptq1_q8_word(ib_col, iqs / 4)))[iqs % 4] = q;
+        if (iqs > 0) {
+            return;
+        }
+        // |isum| <= 32*127 fits int16; keep the raw bits in the half slot.
+        const half2 ds = make_half2(__float2half(d), __short_as_half((short) isum));
+        yw[col_base + ggml_cuda_ptq1_q8_word(ib_col, 8)] = *reinterpret_cast<const int32_t *>(&ds);
+        return;
+    }
+    const int sum = warp_reduce_sum<QK8_1>((int) q);
 
     y[ib].qs[iqs] = q;
 
@@ -225,13 +282,12 @@ static __global__ void fwht_quantize_q8_1(
         const int64_t i0 = base + i * NT + tid;   // element within the row (i0 % 32 == tid % 32)
 
         float amax = fabsf(xi);
-        float sum  = xi;
         amax = warp_reduce_max<QK8_1>(amax);
-        sum  = warp_reduce_sum<QK8_1>(sum);
 
         const float  d = amax / 127.0f;
         const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
 
+        const int isum = warp_reduce_sum<QK8_1>((int) q);
         const int iqs = lane % QK8_1;
 
         if constexpr (layout == GGML_CUDA_Q8_1_PT) {
@@ -241,15 +297,11 @@ static __global__ void fwht_quantize_q8_1(
             const int     e    = i0 % QK_PTQ1_0;
             ycol[((e / 16)*nblk + kb) * 16 + (e % 16)] = q;
 
-            int isum = q;
-            isum = warp_reduce_sum<QK8_1>(isum);
             if (iqs == 0) {
                 half2 * ds = (half2 *) (ycol + 8*nblk*16) + kb*4 + e / QK8_1;
                 *ds = make_half2(__float2half(d), __short_as_half((short) isum));
             }
         } else if constexpr (layout == GGML_CUDA_Q8_1_SOA_ISUM) {
-            int isum = q;
-            isum = warp_reduce_sum<QK8_1>(isum);
             int32_t *     yw       = (int32_t *) vy;
             const int64_t col_base = row * (ne0 / QK8_1) * (int64_t) (sizeof(block_q8_1) / 4);
             const int     ib_col   = (int) (i0 / QK8_1);
@@ -263,7 +315,7 @@ static __global__ void fwht_quantize_q8_1(
             const int64_t ib = (row * ne0 + i0) / QK8_1;
             y[ib].qs[iqs] = q;
             if (iqs == 0) {
-                y[ib].ds = make_half2(d, sum);
+                y[ib].ds = make_half2(d, d * isum);
             }
         }
     }
@@ -922,7 +974,7 @@ void quantize_mmq_q8_1_rms_cuda(
 }
 
 void quantize_row_q8_1_cuda(
-        const float * x, void * vy,
+        const float * x, void * vy, const ggml_cuda_q8_1_layout layout,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
     GGML_ASSERT(ne0 % QK8_1 == 0);
@@ -933,7 +985,22 @@ void quantize_row_q8_1_cuda(
     const dim3 num_blocks(block_num_x, ne1, ne2*ne3);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
-    ggml_cuda_kernel_launch(quantize_q8_1<src_t>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+    switch (layout) {
+        case GGML_CUDA_Q8_1_PT:
+            GGML_ASSERT(ne0 % QK_PTQ1_0 == 0);
+            ggml_cuda_kernel_launch(quantize_q8_1<GGML_CUDA_Q8_1_PT>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+            break;
+        case GGML_CUDA_Q8_1_SOA_ISUM:
+            GGML_ASSERT(ne0 % GGML_CUDA_PTQ1_K_PAD == 0);
+            ggml_cuda_kernel_launch(quantize_q8_1<GGML_CUDA_Q8_1_SOA_ISUM>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+            break;
+        case GGML_CUDA_Q8_1_PQ2:
+            ggml_cuda_kernel_launch(quantize_q8_1<GGML_CUDA_Q8_1_PQ2>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+            break;
+        default:
+            ggml_cuda_kernel_launch(quantize_q8_1<GGML_CUDA_Q8_1_AOS>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+            break;
+    }
 }
 
 void quantize_row_q8_1_cuda(

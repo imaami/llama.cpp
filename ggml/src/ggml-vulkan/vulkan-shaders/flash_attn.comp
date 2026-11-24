@@ -252,9 +252,9 @@ void main() {
                             masksh[c * masksh_stride + r] = m;
                         } else {
 #if defined(FLOAT16)
-                            masksh[c * masksh_stride + r] = USE_SPARSE ? FLOAT_TYPE(NEG_FLT16_MAX) : FLOAT_TYPE(0);
+                            masksh[c * masksh_stride + r] = (USE_SPARSE || PACK_GQA_TOKENS) ? FLOAT_TYPE(NEG_FLT16_MAX) : FLOAT_TYPE(0);
 #else
-                            masksh[c * masksh_stride + r] = USE_SPARSE ? FLOAT_TYPE(NEG_FLT_MAX_OVER_2) : FLOAT_TYPE(0);
+                            masksh[c * masksh_stride + r] = (USE_SPARSE || PACK_GQA_TOKENS) ? FLOAT_TYPE(NEG_FLT_MAX_OVER_2) : FLOAT_TYPE(0);
 #endif
                         }
                     }
