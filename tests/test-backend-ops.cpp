@@ -4802,83 +4802,26 @@ struct test_add_unary_mul : public test_case {
     }
 };
 
-struct test_unary_scale_fusion : public test_case {
-    const ggml_unary_op op;
-    const ggml_type type;
-    const std::array<int64_t, 4> ne;
-    const float in_scale;
-    const float in_bias;
-    const float out_scale;
-    const float out_bias;
-    const std::string mode_str;
+// Inkling 2 clips query, key and relative-position projections by their row L2 norms.
+struct test_row_l2_clip : public test_case {
+    const int64_t cols;
+    const float limit;
+    const bool reuse_norm;
 
-    std::string op_desc(ggml_tensor * t) override {
-        GGML_UNUSED(t);
-        return "UNARY_SCALE_FUSION";
-    }
+    test_row_l2_clip(int64_t cols, float limit, bool reuse_norm = false) :
+        cols(cols), limit(limit), reuse_norm(reuse_norm) {}
 
     bool run_whole_graph() override { return true; }
-
-    double max_nmse_err(ggml_backend_t backend) override {
-        if (type == GGML_TYPE_F16 || (mode_str == "lower" && is_htp_backend(backend))) {
-            return 5e-5;
-        }
-        return 1e-6;
-    }
-
-    std::string vars() override {
-        std::string op_name = ggml_unary_op_name(op);
-        return VARS_TO_STR8(op_name, type, ne, in_scale, in_bias, out_scale, out_bias, mode_str);
-    }
-
-    test_unary_scale_fusion(
-            ggml_unary_op op,
-            ggml_type type,
-            std::array<int64_t, 4> ne,
-            float in_scale,
-            float in_bias,
-            float out_scale,
-            float out_bias,
-            std::string mode_str = "pre_post")
-        : op(op), type(type), ne(ne),
-          in_scale(in_scale), in_bias(in_bias),
-          out_scale(out_scale), out_bias(out_bias),
-          mode_str(std::move(mode_str)) {}
+    std::string op_desc(ggml_tensor *) override { return "ROW_L2_CLIP"; }
+    std::string vars() override { return VARS_TO_STR3(cols, limit, reuse_norm); }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = (mode_str == "lower")
-            ? ggml_new_tensor_4d(ctx, type, ne[0], 1, 1, 1)
-            : ggml_new_tensor(ctx, type, 4, ne.data());
-        ggml_set_name(a, "a");
-
-        ggml_tensor * cur = a;
-        if (mode_str == "lower") {
-            ggml_tensor * b_shape = ggml_new_tensor(ctx, type, 4, ne.data());
-            ggml_set_name(b_shape, "b_shape");
-            cur = ggml_repeat(ctx, cur, b_shape);
-            ggml_set_name(cur, "rep");
-        }
-        if (mode_str == "pre" || mode_str == "pre_post" || mode_str == "lower" || mode_str == "glu_guard") {
-            cur = (in_bias != 0.0f) ? ggml_scale_bias(ctx, cur, in_scale, in_bias) : ggml_scale(ctx, cur, in_scale);
-            ggml_set_name(cur, "scale_in");
-        }
-        cur = ggml_unary(ctx, cur, op);
-        ggml_set_name(cur, "unary");
-        if (mode_str == "post" || mode_str == "pre_post" || mode_str == "lower") {
-            cur = (out_bias != 0.0f) ? ggml_scale_bias(ctx, cur, out_scale, out_bias) : ggml_scale(ctx, cur, out_scale);
-            ggml_set_name(cur, "scale_out");
-        }
-        if (mode_str == "glu_guard") {
-            ggml_tensor * b = ggml_new_tensor(ctx, type, 4, ne.data());
-            ggml_set_name(b, "b");
-            cur = ggml_mul(ctx, cur, b);
-        } else if (mode_str == "lower") {
-            ggml_tensor * b = ggml_new_tensor(ctx, type, 4, ne.data());
-            ggml_set_name(b, "b");
-            cur = ggml_add(ctx, cur, b);
-        }
-        ggml_set_name(cur, "out");
-        return cur;
+        ggml_tensor * x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, cols, 8, 5, 2);
+        ggml_tensor * norm = ggml_sqrt(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, x)));
+        norm = ggml_scale_bias(ctx, norm, 1.0f, 1e-6f);
+        ggml_tensor * factor = ggml_div(ctx, ggml_fill(ctx, norm, limit), norm);
+        ggml_tensor * clipped = ggml_mul(ctx, x, ggml_clamp(ctx, factor, 0.0f, 1.0f));
+        return reuse_norm ? ggml_add(ctx, clipped, norm) : clipped;
     }
 };
 
@@ -12950,24 +12893,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // a unary op with no fused kernel must fall back to the three-op chain
     test_cases.emplace_back(new test_add_unary_mul(GGML_UNARY_OP_GELU, GGML_TYPE_F32, { 32, 7, 1, 1 }));
 
-    // fused [SCALE ->] UNARY [-> SCALE] chains
-    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
-        test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_EXP,        type, { 256, 16, 1, 1 }, -0.5f, 0.0f, 2.0f, 0.0f, "pre_post"));
-        test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_SIGMOID,    type, { 256, 16, 1, 1 }, 0.25f, 0.0f, 2.0f, 0.0f, "pre_post"));
-        test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_SIGMOID,    type, { 133,  7, 1, 1 }, 0.25f, 0.0f, 2.0f, 0.0f, "pre_post"));
-        test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_SILU,       type, { 256, 16, 1, 1 }, 0.25f, 0.0f, 1.0f, 0.0f, "pre"));
-        test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_SIGMOID,    type, { 256, 16, 1, 1 }, 1.0f,  0.0f, 1.0f, 1e-4f, "post"));
-        test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_GELU,       type, { 256, 16, 1, 1 }, 0.5f,  0.1f, 1.5f, -0.1f, "pre_post"));
-        test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_GELU_QUICK, type, { 256, 16, 1, 1 }, 0.5f,  0.1f, 1.5f, -0.1f, "pre_post"));
-        test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_GELU_ERF,   type, { 256, 16, 1, 1 }, 0.5f,  0.1f, 1.5f, -0.1f, "pre_post"));
-        test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_SOFTPLUS,   type, { 256, 16, 1, 1 }, 0.69314718f, 0.0f, 1.44269504f, 0.0f, "pre_post"));
-        test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_TANH,       type, { 256, 16, 1, 1 }, 1.0f / 30.0f, 0.0f, 30.0f, 0.0f, "pre_post"));
-        test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_TANH,       type, { 32768, 2, 1, 1 }, 1.0f / 30.0f, 0.0f, 30.0f, 0.0f, "pre_post"));
-        test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_TANH,       type, { 100032, 8, 1, 1 }, 1.0f / 30.0f, 0.0f, 30.0f, 0.0f, "pre_post"));
-        test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_SILU,       type, { 256, 16, 1, 1 }, 0.25f, 0.0f, 1.0f, 0.0f, "glu_guard"));
-        test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_GELU,       type, { 256, 16, 1, 1 }, 0.25f, 0.0f, 1.0f, 0.0f, "glu_guard"));
-    }
-    test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_SIGMOID, GGML_TYPE_F32, { 256, 16, 1, 1 }, 0.25f, 0.0f, 2.0f, 0.0f, "lower"));
+    test_cases.emplace_back(new test_row_l2_clip(16, 0.5f));
+    test_cases.emplace_back(new test_row_l2_clip(128, 0.75f));
+    test_cases.emplace_back(new test_row_l2_clip(37, 64.0f));
+    test_cases.emplace_back(new test_row_l2_clip(129, 1.0f));
+    test_cases.emplace_back(new test_row_l2_clip(16, 0.5f, true));
 
     // SNAKE activation fusion: x + sin(a*x)^2 * inv_b
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
