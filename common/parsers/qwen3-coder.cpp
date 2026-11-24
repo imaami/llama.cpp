@@ -175,10 +175,10 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
             }));
             // AC stops at the first complete delimiter, so consume the optional newline outside it.
             auto arg_suffix = p.optional(p.literal("\n"));
-            // The model may write an empty string with a single "\n"
-            auto arg_lead   = p.gbnf(p.peek(p.literal("\n</parameter>")) | p.literal("\n") | p.eps(), "");
+            // Leave a lone framing newline for the close when the value is empty.
+            auto arg_lead = p.gbnf(p.peek(p.literal("\n</parameter>")) | p.literal("\n") | p.eps(), "");
             auto arg_string = p.rule("xml-arg-string",
-                arg_lead + p.through(p.tool_arg_string_value(p.until("\n</parameter>\n")), arg_close));
+                arg_lead + p.through(p.tool_arg_string_value(p.until_one_of(arg_close_delims)), arg_close) + arg_suffix);
 
             auto min_calls = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
 
