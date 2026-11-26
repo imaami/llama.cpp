@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+struct ggml_tensor;
+
 // Shared GGUF file format for the K-cache mean-centering bias vectors produced by
 // tools/kv-mean-center and consumed by llama_kv_cache::load_kv_mean_center() (see
 // docs/kv-mean-center.md).
@@ -29,3 +31,6 @@ bool common_kv_mean_center_write(
         const std::vector<common_kv_mean_center_layer> & layers,
         bool k_rot = false,
         uint32_t n_rot_k = 0);
+
+// Width of the Hadamard basis in which k_cache_in is stored, or 0 if unrotated.
+uint32_t common_kv_mean_center_k_rot_size(const ggml_tensor * t);

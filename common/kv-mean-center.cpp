@@ -78,3 +78,33 @@ bool common_kv_mean_center_write(
 
     return ok;
 }
+
+// A split backend graph can replace a rotation node with a named input.
+static uint32_t named_k_rotation_size(const ggml_tensor * t, unsigned depth) {
+    if (!t || depth == 0) {
+        return 0;
+    }
+    if ((strstr(t->name, "attn_inp_k_rot") || strstr(t->name, "attn_rot_dev_") ||
+         strstr(t->name, "cache_k_rot_l")) && t->ne[0] == t->ne[1]) {
+        return (uint32_t) t->ne[0];
+    }
+    for (auto * src : t->src) {
+        if (const uint32_t width = named_k_rotation_size(src, depth - 1)) {
+            return width;
+        }
+    }
+    return 0;
+}
+
+uint32_t common_kv_mean_center_k_rot_size(const ggml_tensor * t) {
+    // A rotation below the K projection (e.g. a folded weight) does not rotate the cache.
+    const ggml_tensor * cur = t;
+    while (cur && (cur->op == GGML_OP_VIEW || cur->op == GGML_OP_RESHAPE || cur->op == GGML_OP_TRANSPOSE ||
+                   cur->op == GGML_OP_PERMUTE || cur->op == GGML_OP_CONT || cur->op == GGML_OP_DIV)) {
+        cur = cur->src[0];
+    }
+    if (cur && cur->op == GGML_OP_MUL_MAT && cur->op_params[1] == GGML_HINT_SRC0_IS_HADAMARD) {
+        return (uint32_t) cur->src[0]->ne[0];
+    }
+    return named_k_rotation_size(t, 9);
+}
