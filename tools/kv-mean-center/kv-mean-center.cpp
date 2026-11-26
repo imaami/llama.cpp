@@ -41,32 +41,10 @@ private:
     std::unordered_map<int32_t, int64_t>              m_count; // il -> total tokens seen
 
     // whether the captured K tensors were produced with the Hadamard K-cache rotation
-    // active, detected from the graph itself: the rotation is a mul_mat against the
-    // "attn_inp_k_rot" input, so it shows up in the ancestry of "k_cache_in-<il>".
+    // active, detected from the graph itself (see common_kv_mean_center_k_rot_size).
     // recorded in the output file so the loader can reject a basis mismatch.
     uint32_t m_n_rot_k = 0;
 };
-
-// look for the "attn_inp_k_rot" input within a few links of the captured tensor. matched as a
-// substring: views append a suffix ("attn_inp_k_rot (reshaped)") and the backend scheduler
-// decorates split inputs with a backend prefix and split index ("MTL0#attn_inp_k_rot#0")
-static uint32_t tensor_k_rot_size(const struct ggml_tensor * t, int depth = 8) {
-    if (t == nullptr || depth < 0) {
-        return 0;
-    }
-    if (strstr(t->name, "attn_inp_k_rot") != nullptr) {
-        if (t->ne[0] == t->ne[1]) {
-            return (uint32_t) t->ne[0];
-        }
-    }
-    for (int i = 0; i < GGML_MAX_SRC; ++i) {
-        const uint32_t size = tensor_k_rot_size(t->src[i], depth - 1);
-        if (size > 0) {
-            return size;
-        }
-    }
-    return 0;
-}
 
 // "k_cache_in-<il>" -> il, as formatted by llm_graph_context::cb() (ggml_format_name("%s-%d", ...))
 static bool parse_k_cache_in_layer(const char * name, int32_t & il) {
@@ -101,7 +79,7 @@ bool kv_mean_collector::collect(struct ggml_tensor * t, bool ask) {
     std::lock_guard<std::mutex> lock(m_mutex);
 
     if (m_n_rot_k == 0) {
-        m_n_rot_k = tensor_k_rot_size(t);
+        m_n_rot_k = common_kv_mean_center_k_rot_size(t);
     }
 
     // cpy_k() can be fed an F32, F16, or BF16 Kcur depending on backend/compute settings.
