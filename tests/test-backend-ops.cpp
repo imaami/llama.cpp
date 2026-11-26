@@ -1469,15 +1469,6 @@ struct test_case {
         std::string unsupported_str;
         for (ggml_backend_t backend : {backend1, backend2}) {
             for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != NULL; t = ggml_get_next_tensor(ctx.get(), t)) {
-                // Indexed FA is implemented in the CPU reference kernel, but deliberately
-                // excluded from CPU scheduler placement. Check the other FA inputs as usual.
-                if (backend == backend2 && ggml_flash_attn_ext_has_indexed_bias(t)) {
-                    ggml_tensor plain = *t;
-                    ggml_flash_attn_ext_set_bias(&plain, nullptr, nullptr);
-                    if (ggml_backend_supports_op(backend, &plain)) {
-                        continue;
-                    }
-                }
                 if (!ggml_backend_supports_op(backend, t)) {
                     supported = false;
                     if (unsupported_str.empty()) {
@@ -6696,192 +6687,6 @@ struct test_gated_delta_net_replay : public test_case {
     }
 };
 
-struct test_gated_delta_net_snapshots : public test_case {
-    const ggml_type type;
-
-    const int64_t head_count;
-    const int64_t head_size;
-    const int64_t n_seq_tokens;
-    const int64_t n_seqs;
-    const int     v_repeat;
-    const bool    permuted;
-    const bool    kda;
-    const int64_t K; // snapshot slot count: 1 = final-only, >1 = last K states
-    const bool    rows_mode; // rows-indexed state read from a 2D cache view (src[6])
-    const int64_t cache_rows; // rows-mode cache row count (-1 => n_seqs + 3)
-    const bool    raw_gates; // beta / g pre-activation, folded in by ggml_gated_delta_net_set_raw_gates
-
-    const bool    raw_edges;
-    const bool    rows_view;
-    int           n_init = 0;
-
-    std::string vars() override {
-        return VARS_TO_STR14(type, head_count, head_size, n_seq_tokens, n_seqs, v_repeat, permuted, kda, K, rows_mode, cache_rows, raw_gates, raw_edges, rows_view);
-    }
-
-    int64_t n_cache_rows() const { return cache_rows > 0 ? cache_rows : n_seqs + 3; }
-
-    test_gated_delta_net_snapshots(ggml_type type = GGML_TYPE_F32,
-            int64_t head_count = 4, int64_t head_size = 16, int64_t n_seq_tokens = 1, int64_t n_seqs = 1,
-            int v_repeat = 1, bool permuted = false, bool kda = false, int64_t K = 1, bool rows_mode = false,
-            int64_t cache_rows = -1, bool raw_gates = false, bool raw_edges = false, bool rows_view = false)
-        : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-          v_repeat(v_repeat), permuted(permuted), kda(kda), K(K), rows_mode(rows_mode), cache_rows(cache_rows), raw_gates(raw_gates), raw_edges(raw_edges), rows_view(rows_view) {}
-
-    int n_eval() override { return raw_edges || rows_mode ? 3 : 1; }
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * q;
-        ggml_tensor * k;
-        ggml_tensor * v;
-        if (permuted) {
-            // create with dims 1 and 2 swapped, then permute back to get non-contiguous layout
-            q = ggml_permute(ctx, ggml_new_tensor_4d(ctx, type, head_size, n_seq_tokens, head_count, n_seqs), 0, 2, 1, 3);
-            k = ggml_permute(ctx, ggml_new_tensor_4d(ctx, type, head_size, n_seq_tokens, head_count, n_seqs), 0, 2, 1, 3);
-            v = ggml_permute(ctx, ggml_new_tensor_4d(ctx, type, head_size, n_seq_tokens, head_count * v_repeat, n_seqs), 0, 2, 1, 3);
-        } else {
-            q = ggml_new_tensor_4d(ctx, type, head_size, head_count, n_seq_tokens, n_seqs);
-            k = ggml_new_tensor_4d(ctx, type, head_size, head_count, n_seq_tokens, n_seqs);
-            v = ggml_new_tensor_4d(ctx, type, head_size, head_count * v_repeat, n_seq_tokens, n_seqs);
-        }
-        ggml_set_name(q, "q");
-        ggml_set_name(k, "k");
-        ggml_set_name(v, "v");
-        const int64_t g_ne0 = kda ? head_size : 1;
-        ggml_tensor * g     = ggml_new_tensor_4d(ctx, type, g_ne0, head_count * v_repeat, n_seq_tokens, n_seqs);
-        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, type, 1, head_count * v_repeat, n_seq_tokens, n_seqs);
-        ggml_set_name(g,     "g");
-        ggml_set_name(beta,  "beta");
-        // q/k are L2-normalised in qwen35/kimi-linear before delta_net
-        q = ggml_l2_norm(ctx, q, 1e-6f);
-        k = ggml_l2_norm(ctx, k, 1e-6f);
-        ggml_tensor * out;
-        if (rows_mode) {
-            // 2D cache view with more rows than sequences; per-seq state rows
-            // are picked via the I32 rows tensor (see initialize_tensors)
-            const int64_t D = head_size * head_size * head_count * v_repeat;
-            ggml_tensor * states = rows_view
-                ? ggml_new_tensor_1d(ctx, type, D * n_cache_rows() + 1)
-                : ggml_new_tensor_2d(ctx, type, D, n_cache_rows());
-            ggml_tensor * rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs + (rows_view ? 1 : 0));
-            ggml_set_name(states, "state");
-            ggml_set_name(rows,   "rows");
-            if (rows_view) {
-                states = ggml_view_2d(ctx, states, D, n_cache_rows(), D * sizeof(float), sizeof(float));
-                rows = ggml_view_1d(ctx, rows, n_seqs, sizeof(int32_t));
-            }
-            out = ggml_gated_delta_net_rows(ctx, q, k, v, g, beta, states, rows, K);
-        } else {
-            ggml_tensor * state = ggml_new_tensor_4d(ctx, type, head_size, head_size, head_count * v_repeat, n_seqs);
-            ggml_set_name(state, "state");
-            out = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, K);
-        }
-        if (raw_gates) {
-            ggml_tensor * dt_bias = ggml_new_tensor_1d(ctx, type, head_count * v_repeat + (raw_edges ? 1 : 0));
-            ggml_tensor * a       = ggml_new_tensor_1d(ctx, type, head_count * v_repeat + (raw_edges ? 3 : 0));
-            ggml_set_name(dt_bias, "dt_bias");
-            ggml_set_name(a,       "a");
-            if (raw_edges) {
-                dt_bias = ggml_view_1d(ctx, dt_bias, head_count * v_repeat, sizeof(float));
-                a = ggml_view_1d(ctx, a, head_count * v_repeat, 3 * sizeof(float));
-            }
-            ggml_gated_delta_net_set_raw_gates(out, dt_bias, a);
-        }
-        return out;
-    }
-
-    void initialize_tensors(ggml_context * ctx) override {
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (ggml_is_view_op(t->op)) { continue; }
-            if (raw_edges && (strcmp(t->name, "g") == 0 || strcmp(t->name, "beta") == 0)) {
-                // Cover saturated sigmoid and both sides of the softplus cutoff.
-                const float edges[] = {-100.0f, -21.0f, -1.0f, 0.0f, 19.999f, 20.0f, 20.001f, 100.0f};
-                std::vector<float> data(ggml_nelements(t));
-                for (size_t i = 0; i < data.size(); ++i) {
-                    data[i] = edges[(i + n_init) % 8];
-                }
-                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
-            } else if (strcmp(t->name, "g") == 0) {
-                // raw: pre-softplus alpha; a[h] * softplus(g + dt_bias) lands in the usual decay range
-                init_tensor_uniform(t, raw_gates ? -3.0f : -20.0f, raw_gates ? 3.0f : -1e-4f);
-            } else if (strcmp(t->name, "beta") == 0) {
-                init_tensor_uniform(t, raw_gates ? -4.0f : 0.0f, raw_gates ? 4.0f : 1.0f);
-            } else if (strcmp(t->name, "dt_bias") == 0) {
-                init_tensor_uniform(t, raw_edges ? 0.0f : -1.0f, raw_edges ? 0.0f : 1.0f);
-            } else if (strcmp(t->name, "a") == 0) {
-                init_tensor_uniform(t, raw_edges ? -0.05f : -8.0f, -0.05f);
-            } else if (strcmp(t->name, "v") == 0) {
-                init_tensor_uniform(t, -0.3f, 5.0f);
-            } else if (strcmp(t->name, "rows") == 0) {
-                // deterministic, distinct, in-range cache rows
-                std::vector<int32_t> idx(t->ne[0]);
-                for (int64_t i = 0; i < t->ne[0]; i++) {
-                    idx[i] = (int32_t) ((i*2 + 1 + n_init) % n_cache_rows());
-                }
-                ggml_backend_tensor_set(t, idx.data(), 0, idx.size()*sizeof(int32_t));
-            } else {
-                init_tensor_uniform(t);
-            }
-        }
-        ++n_init;
-    }
-};
-
-// Read indexed state, store snapshots in cache holes, then resume from an older snapshot.
-struct test_gated_delta_net_rows_update : public test_gated_delta_net_snapshots {
-    ggml_tensor * first = nullptr;
-    ggml_tensor * cache_update = nullptr;
-    ggml_tensor * resumed = nullptr;
-
-    test_gated_delta_net_rows_update(int64_t head_size, int64_t n_tokens, int64_t n_seqs, int64_t K,
-                                    bool raw_gates, bool views, bool kda = false)
-        : test_gated_delta_net_snapshots(GGML_TYPE_F32, 4, head_size, n_tokens, n_seqs, 1, false, kda, K, true,
-                              2 * std::min(n_tokens, K) * n_seqs + 3, raw_gates, false, views) {}
-
-    std::string op_desc(ggml_tensor *) override { return "GATED_DELTA_NET_ROWS_UPDATE"; }
-    bool run_whole_graph() override { return true; }
-    std::vector<ggml_tensor *> fusion_test_nodes() override { return {first, cache_update, resumed}; }
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        first = test_gated_delta_net_snapshots::build_graph(ctx);
-        const int64_t D = head_size * head_size * head_count;
-        const int64_t n_written = std::min(n_seq_tokens, K);
-        const int64_t attn_size = head_size * head_count * n_seq_tokens * n_seqs;
-        ggml_tensor * snapshots = ggml_view_2d(ctx, first, D, n_written * n_seqs, D * sizeof(float), attn_size * sizeof(float));
-        ggml_tensor * write_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_written * n_seqs);
-        ggml_set_name(write_rows, "write_rows");
-        cache_update = ggml_set_rows(ctx, first->src[5], snapshots, write_rows);
-        ggml_tensor * resume_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
-        ggml_set_name(resume_rows, "resume_rows");
-        resumed = ggml_gated_delta_net_rows(ctx, first->src[0], first->src[1], first->src[2],
-                                           first->src[3], first->src[4], cache_update, resume_rows, K);
-        if (raw_gates) {
-            ggml_gated_delta_net_set_raw_gates(resumed, first->src[7], first->src[8]);
-        }
-        return resumed;
-    }
-
-    void initialize_tensors(ggml_context * ctx) override {
-        test_gated_delta_net_snapshots::initialize_tensors(ctx);
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (strcmp(t->name, "write_rows") == 0) {
-                std::vector<int64_t> ids(ggml_nelements(t));
-                for (size_t i = 0; i < ids.size(); ++i) {
-                    ids[i] = (2 * i + n_init) % n_cache_rows();
-                }
-                ggml_backend_tensor_set(t, ids.data(), 0, ggml_nbytes(t));
-            } else if (strcmp(t->name, "resume_rows") == 0) {
-                std::vector<int32_t> ids(n_seqs);
-                const int64_t slot = std::min(n_seq_tokens, K) > 1 ? 1 : 0;
-                for (int64_t i = 0; i < n_seqs; ++i) {
-                    ids[i] = (2 * (slot * n_seqs + i) + n_init) % n_cache_rows();
-                }
-                ggml_backend_tensor_set(t, ids.data(), 0, ggml_nbytes(t));
-            }
-        }
-    }
-};
-
 // the conv state of a recurrent layer, then silu(ssm_conv), with the nodes in the order of the CUDA graph_optimize
 // replay: the window columns gathered from the history, the new columns appended and stored back (build_conv_state_replay)
 // else:   the state concatenated with the new columns, the last columns stored back (build_conv_state)
@@ -7145,6 +6950,192 @@ struct test_gdn_prologue : public test_case {
     }
 };
 
+struct test_gated_delta_net_snapshots : public test_case {
+    const ggml_type type;
+
+    const int64_t head_count;
+    const int64_t head_size;
+    const int64_t n_seq_tokens;
+    const int64_t n_seqs;
+    const int     v_repeat;
+    const bool    permuted;
+    const bool    kda;
+    const int64_t K; // snapshot slot count: 1 = final-only, >1 = last K states
+    const bool    rows_mode; // rows-indexed state read from a 2D cache view (src[6])
+    const int64_t cache_rows; // rows-mode cache row count (-1 => n_seqs + 3)
+    const bool    raw_gates; // beta / g pre-activation, folded in by ggml_gated_delta_net_set_raw_gates
+
+    const bool    raw_edges;
+    const bool    rows_view;
+    int           n_init = 0;
+
+    std::string vars() override {
+        return VARS_TO_STR14(type, head_count, head_size, n_seq_tokens, n_seqs, v_repeat, permuted, kda, K, rows_mode, cache_rows, raw_gates, raw_edges, rows_view);
+    }
+
+    int64_t n_cache_rows() const { return cache_rows > 0 ? cache_rows : n_seqs + 3; }
+
+    test_gated_delta_net_snapshots(ggml_type type = GGML_TYPE_F32,
+            int64_t head_count = 4, int64_t head_size = 16, int64_t n_seq_tokens = 1, int64_t n_seqs = 1,
+            int v_repeat = 1, bool permuted = false, bool kda = false, int64_t K = 1, bool rows_mode = false,
+            int64_t cache_rows = -1, bool raw_gates = false, bool raw_edges = false, bool rows_view = false)
+        : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
+          v_repeat(v_repeat), permuted(permuted), kda(kda), K(K), rows_mode(rows_mode), cache_rows(cache_rows), raw_gates(raw_gates), raw_edges(raw_edges), rows_view(rows_view) {}
+
+    int n_eval() override { return raw_edges || rows_mode ? 3 : 1; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q;
+        ggml_tensor * k;
+        ggml_tensor * v;
+        if (permuted) {
+            // create with dims 1 and 2 swapped, then permute back to get non-contiguous layout
+            q = ggml_permute(ctx, ggml_new_tensor_4d(ctx, type, head_size, n_seq_tokens, head_count, n_seqs), 0, 2, 1, 3);
+            k = ggml_permute(ctx, ggml_new_tensor_4d(ctx, type, head_size, n_seq_tokens, head_count, n_seqs), 0, 2, 1, 3);
+            v = ggml_permute(ctx, ggml_new_tensor_4d(ctx, type, head_size, n_seq_tokens, head_count * v_repeat, n_seqs), 0, 2, 1, 3);
+        } else {
+            q = ggml_new_tensor_4d(ctx, type, head_size, head_count, n_seq_tokens, n_seqs);
+            k = ggml_new_tensor_4d(ctx, type, head_size, head_count, n_seq_tokens, n_seqs);
+            v = ggml_new_tensor_4d(ctx, type, head_size, head_count * v_repeat, n_seq_tokens, n_seqs);
+        }
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+        const int64_t g_ne0 = kda ? head_size : 1;
+        ggml_tensor * g     = ggml_new_tensor_4d(ctx, type, g_ne0, head_count * v_repeat, n_seq_tokens, n_seqs);
+        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, type, 1, head_count * v_repeat, n_seq_tokens, n_seqs);
+        ggml_set_name(g,     "g");
+        ggml_set_name(beta,  "beta");
+        // q/k are L2-normalised in qwen35/kimi-linear before delta_net
+        q = ggml_l2_norm(ctx, q, 1e-6f);
+        k = ggml_l2_norm(ctx, k, 1e-6f);
+        ggml_tensor * out;
+        if (rows_mode) {
+            // 2D cache view with more rows than sequences; per-seq state rows
+            // are picked via the I32 rows tensor (see initialize_tensors)
+            const int64_t D = head_size * head_size * head_count * v_repeat;
+            ggml_tensor * states = rows_view
+                ? ggml_new_tensor_1d(ctx, type, D * n_cache_rows() + 1)
+                : ggml_new_tensor_2d(ctx, type, D, n_cache_rows());
+            ggml_tensor * rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs + (rows_view ? 1 : 0));
+            ggml_set_name(states, "state");
+            ggml_set_name(rows,   "rows");
+            if (rows_view) {
+                states = ggml_view_2d(ctx, states, D, n_cache_rows(), D * sizeof(float), sizeof(float));
+                rows = ggml_view_1d(ctx, rows, n_seqs, sizeof(int32_t));
+            }
+            out = ggml_gated_delta_net_rows(ctx, q, k, v, g, beta, states, rows, K);
+        } else {
+            ggml_tensor * state = ggml_new_tensor_4d(ctx, type, head_size, head_size, head_count * v_repeat, n_seqs);
+            ggml_set_name(state, "state");
+            out = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, K);
+        }
+        if (raw_gates) {
+            ggml_tensor * dt_bias = ggml_new_tensor_1d(ctx, type, head_count * v_repeat + (raw_edges ? 1 : 0));
+            ggml_tensor * a       = ggml_new_tensor_1d(ctx, type, head_count * v_repeat + (raw_edges ? 3 : 0));
+            ggml_set_name(dt_bias, "dt_bias");
+            ggml_set_name(a,       "a");
+            if (raw_edges) {
+                dt_bias = ggml_view_1d(ctx, dt_bias, head_count * v_repeat, sizeof(float));
+                a = ggml_view_1d(ctx, a, head_count * v_repeat, 3 * sizeof(float));
+            }
+            ggml_gated_delta_net_set_raw_gates(out, dt_bias, a);
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (raw_edges && (strcmp(t->name, "g") == 0 || strcmp(t->name, "beta") == 0)) {
+                // Cover saturated sigmoid and both sides of the softplus cutoff.
+                const float edges[] = {-100.0f, -21.0f, -1.0f, 0.0f, 19.999f, 20.0f, 20.001f, 100.0f};
+                std::vector<float> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); ++i) {
+                    data[i] = edges[(i + n_init) % 8];
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "g") == 0) {
+                // raw: pre-softplus alpha; a[h] * softplus(g + dt_bias) lands in the usual decay range
+                init_tensor_uniform(t, raw_gates ? -3.0f : -20.0f, raw_gates ? 3.0f : -1e-4f);
+            } else if (strcmp(t->name, "beta") == 0) {
+                init_tensor_uniform(t, raw_gates ? -4.0f : 0.0f, raw_gates ? 4.0f : 1.0f);
+            } else if (strcmp(t->name, "dt_bias") == 0) {
+                init_tensor_uniform(t, raw_edges ? 0.0f : -1.0f, raw_edges ? 0.0f : 1.0f);
+            } else if (strcmp(t->name, "a") == 0) {
+                init_tensor_uniform(t, raw_edges ? -0.05f : -8.0f, -0.05f);
+            } else if (strcmp(t->name, "v") == 0) {
+                init_tensor_uniform(t, -0.3f, 5.0f);
+            } else if (strcmp(t->name, "rows") == 0) {
+                // deterministic, distinct, in-range cache rows
+                std::vector<int32_t> idx(t->ne[0]);
+                for (int64_t i = 0; i < t->ne[0]; i++) {
+                    idx[i] = (int32_t) ((i*2 + 1 + n_init) % n_cache_rows());
+                }
+                ggml_backend_tensor_set(t, idx.data(), 0, idx.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+        ++n_init;
+    }
+};
+
+// Read indexed state, store snapshots in cache holes, then resume from an older snapshot.
+struct test_gated_delta_net_rows_update : public test_gated_delta_net_snapshots {
+    ggml_tensor * first = nullptr;
+    ggml_tensor * cache_update = nullptr;
+    ggml_tensor * resumed = nullptr;
+
+    test_gated_delta_net_rows_update(int64_t head_size, int64_t n_tokens, int64_t n_seqs, int64_t K,
+                                    bool raw_gates, bool views, bool kda = false)
+        : test_gated_delta_net_snapshots(GGML_TYPE_F32, 4, head_size, n_tokens, n_seqs, 1, false, kda, K, true,
+                              2 * std::min(n_tokens, K) * n_seqs + 3, raw_gates, false, views) {}
+
+    std::string op_desc(ggml_tensor *) override { return "GATED_DELTA_NET_ROWS_UPDATE"; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return {first, cache_update, resumed}; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        first = test_gated_delta_net_snapshots::build_graph(ctx);
+        const int64_t D = head_size * head_size * head_count;
+        const int64_t n_written = std::min(n_seq_tokens, K);
+        const int64_t attn_size = head_size * head_count * n_seq_tokens * n_seqs;
+        ggml_tensor * snapshots = ggml_view_2d(ctx, first, D, n_written * n_seqs, D * sizeof(float), attn_size * sizeof(float));
+        ggml_tensor * write_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_written * n_seqs);
+        ggml_set_name(write_rows, "write_rows");
+        cache_update = ggml_set_rows(ctx, first->src[5], snapshots, write_rows);
+        ggml_tensor * resume_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+        ggml_set_name(resume_rows, "resume_rows");
+        resumed = ggml_gated_delta_net_rows(ctx, first->src[0], first->src[1], first->src[2],
+                                           first->src[3], first->src[4], cache_update, resume_rows, K);
+        if (raw_gates) {
+            ggml_gated_delta_net_set_raw_gates(resumed, first->src[7], first->src[8]);
+        }
+        return resumed;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_gated_delta_net_snapshots::initialize_tensors(ctx);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "write_rows") == 0) {
+                std::vector<int64_t> ids(ggml_nelements(t));
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    ids[i] = (2 * i + n_init) % n_cache_rows();
+                }
+                ggml_backend_tensor_set(t, ids.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "resume_rows") == 0) {
+                std::vector<int32_t> ids(n_seqs);
+                const int64_t slot = std::min(n_seq_tokens, K) > 1 ? 1 : 0;
+                for (int64_t i = 0; i < n_seqs; ++i) {
+                    ids[i] = (2 * (slot * n_seqs + i) + n_init) % n_cache_rows();
+                }
+                ggml_backend_tensor_set(t, ids.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+};
+
 // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
 struct test_gated_delta_net_cache_fusion : public test_case {
     const ggml_type type;
@@ -7335,7 +7326,7 @@ struct test_gated_delta_net_gathered_state : public test_case {
 
         ggml_tensor * state = ggml_get_rows(ctx, cache, ids);
         state = ggml_reshape_4d(ctx, state, head_size, head_size, head_count, 1);
-        return ggml_gated_delta_net(ctx, q, k, v, g, beta, state, 1);
+        return ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -14097,6 +14088,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32,  2, 64, 8500000, 1, 1, false));
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16,  2, 64, 8500000, 1, 1, false));
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_Q4_0, 32, 64, 8500000, 1, 1, false));
+
     for (bool view : {false, true}) {
         test_cases.emplace_back(new test_ptq1_decode(view));
     }
@@ -17320,6 +17312,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(192, 128, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
     test_cases.emplace_back(new test_flash_attn_ext(320, 256, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
+
     // Bonsai MTP: two-token GQA6 packing, odd-token tails, and a second packed
     // tile. Small/large KV exercise unsplit and split-K output addressing;
     // permuted, offset Q/K/V views exercise independent head/token strides.
