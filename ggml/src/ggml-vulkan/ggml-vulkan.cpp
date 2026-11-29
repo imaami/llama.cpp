@@ -17627,6 +17627,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
                 match_pattern(rope_view_set_rows_pattern, j) ||
                 match_pattern(ssm_conv_res_scale_pattern, j) ||
+                (match_pattern(unary_mul_pattern, j) && ggml_vk_can_fuse_unary_mul_pair(graph, j)) ||
                 match_pattern(hc_post_gate_pattern, j)) {
                 continue;
             }
