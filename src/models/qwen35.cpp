@@ -285,12 +285,6 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
             loop_prefix = step + "layer.";
         }
         if (looping && il >= coda_start) {
-            if (il == coda_start && model.loop->cd_omega != 0.0f) {
-                ggml_tensor * diff = ggml_sub(ctx0, inpL, reference);
-                ggml_tensor * cd = ggml_add(ctx0, inpL, ggml_scale(ctx0, diff, model.loop->cd_omega));
-                inpL = loop_match_rms(ctx0, cd, inpL);
-                cb(inpL, "loop_cd", il);
-            }
             const int j = il - coda_start;
             loop_prefix = j < (int) model.loop->coda_lora_layers ? "coda." + std::to_string(j) + "." : "";
             loop_pass_idx = -1;
@@ -342,6 +336,15 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
 
         // Input for next layer
         inpL = cur;
+        if (looping && il + 1 == coda_start && model.loop->cd_omega != 0.0f) {
+            // A core that reaches the final trunk layer can have its output rows narrowed.
+            if (il == n_layer - 1 && narrow_last) {
+                reference = ggml_get_rows(ctx0, reference, inp_out_ids);
+            }
+            ggml_tensor * diff = ggml_sub(ctx0, cur, reference);
+            inpL = loop_match_rms(ctx0, ggml_add(ctx0, cur, ggml_scale(ctx0, diff, model.loop->cd_omega)), cur);
+            cb(inpL, "loop_cd", coda_start);
+        }
 
         // multi-layer hidden-state tap: if this layer index is registered for
         // capture, slice it to the requested output rows (masked layout) and
