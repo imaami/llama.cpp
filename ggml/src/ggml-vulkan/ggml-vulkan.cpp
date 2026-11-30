@@ -1461,8 +1461,8 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
 static constexpr uint32_t FA_FLAG_BIAS_STAGE = 256;
 
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
-                                                  bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool pack_gqa_tokens, ggml_type k_type, ggml_type v_type,
-                                                  uint32_t bias_bins) {
+                                                  bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, ggml_type k_type, ggml_type v_type,
+                                                  uint32_t bias_bins, uint32_t gqa_tok) {
     const bool old_amd_windows = device->vendor_id == VK_VENDOR_ID_AMD && device->driver_id == vk::DriverId::eAmdProprietary &&
                                  (device->architecture == AMD_GCN || device->architecture == AMD_RDNA1 || device->architecture == AMD_RDNA2);
 
@@ -1473,8 +1473,7 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
                      (use_sparse        ? 16 : 0) |
                      (params.q_in_regs  ? 32 : 0) |
                      (params.flip       ? 64 : 0) |
-                     (params.flip_direct ? 128 : 0) |
-                     (pack_gqa_tokens   ? 256 : 0);
+                     (params.flip_direct ? 128 : 0);
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
 
@@ -9635,37 +9634,39 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                             (int64_t)KV >= std::max<int64_t>(4096, min_ratio * (int64_t)n_kv_max) &&
                             (gqa_ratio > 1 || (tuning_params.path == FA_SCALAR && N == 1));
 
-    // Short MTP verification shares K/V between adjacent tokens as well as GQA heads.
-    // Two GQA6 queries fit the same 16-row coopmat tile as a single query, so this
-    // reuses the K/V loads and dequantization without increasing the tile size.
-    // The override also enables the common row mapping on scalar for validation;
-    // wider batches/other devices remain experimental until measured on hardware.
-    static const char * pack_gqa_env = getenv("GGML_VK_FA_GQA_PACK");
-    const bool force_pack_gqa = pack_gqa_env && strcmp(pack_gqa_env, "1") == 0;
-    const bool disable_pack_gqa = pack_gqa_env && strcmp(pack_gqa_env, "0") == 0;
-    const bool default_pack_gqa = ctx->device->architecture == AMD_RDNA4 &&
-                                  tuning_params.path == FA_COOPMAT1 && gqa_ratio == 6 && neq1 == 2;
-    // The default is measured with Q8_0 K / Q4_0 V only. The row mapping does not depend on
-    // the K/V types, so the override also packs other caches (e.g. q8_0/q8_0) for A/B runs.
-    const bool pack_kv_types = force_pack_gqa || (k_type_eff == GGML_TYPE_Q8_0 && v_type_eff == GGML_TYPE_Q4_0);
-    bool pack_gqa_tokens = false;
-    if (!has_bias && !disable_pack_gqa && (force_pack_gqa || default_pack_gqa) &&
-        neq1 >= 2 && neq1 <= 4 && gqa_ratio > 1 && pack_kv_types &&
-        !sinks && max_bias == 0.0f && logit_softcap == 0.0f && n_kv_max == 0 &&
-        (!mask || (nem0 == KV && nem1 >= neq1)) &&
-        (tuning_params.path == FA_SCALAR || tuning_params.path == FA_COOPMAT1)) {
-        const uint32_t packed_rows = 2 * gqa_ratio;
-        // The scalar override may use a larger tile even for short KV, so both
-        // split and unsplit indexing can be exercised on software Vulkan devices.
-        const uint32_t tuning_kv = force_pack_gqa ? std::max(KV, 1024u) : KV;
-        const vk_fa_tuning_params packed_params = get_fa_tuning_params(ctx->device, HSK, HSV, packed_rows, tuning_kv,
-                                                                      k_type_eff, v_type_eff, f32acc, qk_ratio);
-        if (packed_params.path == tuning_params.path && packed_rows <= packed_params.block_rows &&
-            (force_pack_gqa || packed_params.block_rows == tuning_params.block_rows)) {
-            pack_gqa_tokens = true;
-            tuning_params = packed_params;
-            N = packed_rows;
-            workgroups_x = CEIL_DIV((uint32_t)neq1, 2u);
+    // Intel Alchemist prefers more workgroups
+    const uint32_t shader_core_count_multiplier = (ctx->device->vendor_id == VK_VENDOR_ID_INTEL && ctx->device->architecture != INTEL_XE2) ? 2 : 1;
+
+    // Use a placeholder core count if one isn't available. split_k is a big help for perf.
+    const uint32_t shader_core_count = ctx->device->shader_core_count ? ctx->device->shader_core_count * shader_core_count_multiplier : 16;
+
+    // Fold several query tokens into one GQA row tile, so each K/V block is loaded once per gqa_tok tokens
+    uint32_t gqa_tok = 1;
+    static const char * pack_gqa = getenv("GGML_VK_FA_GQA_PACK");
+    static const bool force_qtok_fold = pack_gqa && strcmp(pack_gqa, "1") == 0;
+    static const bool disable_qtok_fold = getenv("GGML_VK_FA_QTOK_FOLD_DISABLE") != nullptr ||
+                                          (pack_gqa && strcmp(pack_gqa, "0") == 0);
+    if (!disable_qtok_fold && gqa_ratio > 1 && neq1 > 1 && !use_sparse) {
+        vk_fa_tuning_params fold_params = tuning_params;
+        bool fold_pays = true;
+        if (tuning_params.path == FA_SCALAR) {
+            // the scalar tile size depends on the row count, so size it for all folded rows
+            fold_params = get_fa_tuning_params(ctx->device, HSK, HSV, gqa_ratio * neq1, KV, k_type_eff, v_type_eff, f32acc, qk_ratio);
+            // scalar: fold if the unfolded dispatch gets no split_k (more tokens than rows), or if the fold adds no padded rows and each KV split keeps at least 16 blocks
+            const uint32_t fold_tok = std::max(1u, fold_params.block_rows / gqa_ratio);
+            const uint32_t fold_wgs = CEIL_DIV(neq1, fold_tok) * workgroups_y * workgroups_z;
+            const uint32_t fold_split = std::max(1u, shader_core_count * 2 / fold_wgs);
+            const uint32_t split_blocks = ROUNDUP_POW2(std::max(1u, KV / fold_split), fold_params.block_cols) / fold_params.block_cols;
+            fold_pays = force_qtok_fold || neq1 > tuning_params.block_rows ||
+                        (CEIL_DIV(neq1, fold_tok) * fold_params.block_rows <= neq1 * tuning_params.block_rows && split_blocks >= 16);
+            fold_pays = fold_pays && ggml_vk_flash_attn_scalar_shmem_support(ctx->device, fold_params, HSK, HSV, f32acc, k_type_eff, v_type_eff);
+        }
+        // the mask opt bits are read for row block 0, so it has to hold every token
+        if (fold_pays && fold_params.path == tuning_params.path && fold_params.block_rows >= 2 * gqa_ratio && fold_params.block_rows >= neq1) {
+            tuning_params = fold_params;
+            gqa_tok = tuning_params.block_rows / gqa_ratio;
+            N = gqa_tok * gqa_ratio;
+            workgroups_x = (uint32_t)CEIL_DIV(neq1, gqa_tok);
         }
     }
 
@@ -9722,11 +9723,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     // Only use mask opt when the mask is fairly large. This hasn't been tuned extensively.
-    bool use_mask_opt = mask && !use_sparse && !pack_gqa_tokens && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
+    bool use_mask_opt = mask && !use_sparse && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
                         && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
-                                                                   mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, pack_gqa_tokens, k_type_eff, v_type_eff,
-                                                                   bias_bins);
+                                                                   mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, k_type_eff, v_type_eff,
+                                                                   bias_bins, gqa_tok);
+    // GQA rows share one index row, the per-element bias is cheaper there
+    if (bias_bins && gqa_ratio == 1 && tuning_params.path == FA_COOPMAT2 &&
+        ggml_vk_flash_attn_cm2_bias_stage_shmem_support(ctx->device, tuning_params, f32acc)) {
+        fa_pipeline_state.flags |= FA_FLAG_BIAS_STAGE;
+    }
 
     vk_pipeline pipeline = nullptr;
 

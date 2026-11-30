@@ -17,7 +17,7 @@ vk_fa_dequant_kv ggml_vk_fa_dequant_kv(const vk_device & device, const ggml_tens
 
     // Read long quantized caches directly in RDNA4 indexed attention. Expanding Inkling's
     // full-context K/V at 128K requires 512 MiB per operation; compact windows keep the copy path.
-    if (device->architecture == AMD_RDNA4 && k->ne[1] > 4096 && ggml_flash_attn_ext_has_indexed_bias(dst)) {
+    if (device->architecture == AMD_RDNA4 && k->ne[1] > 4096 && ggml_flash_attn_ext_bias_is_indexed(dst)) {
         return { false, false, 0 };
     }
 

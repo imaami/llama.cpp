@@ -198,7 +198,8 @@ void ggml_cuda_mul_mat_q(
         const ggml_cuda_mm_fusion_args_host * fusion,
         const ggml_tensor * swiglu_gate, const ggml_tensor * norm_weight, const ggml_tensor * norm_scale,
         void * external_q8, bool quantize_external, const float * external_norm_scale) {
-    GGML_ASSERT(        src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
+    GGML_ASSERT((!swiglu_gate && !norm_weight) || src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
     // Bonsai input fusions (SwiGLU or RMS norm applied while quantizing src1, shared Q8 activations)
@@ -313,7 +314,7 @@ void ggml_cuda_mul_mat_q(
                 static constexpr size_t align_float8 = 32;
                 const bool use_aligned_float8 = ggml_cuda_is_aligned(src1, align_float8);
                 static_assert(sizeof(block_fp4_mmq) == 4 * sizeof(block_q8_1));
-                quantize_mmq_fp4_cuda(src1_d, nullptr, src1_q8_ptr, src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
+                quantize_mmq_fp4_cuda(src1->data, src1->type, nullptr, src1_q8_ptr, src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
                                         ne11, ne12, ne13, stream);
 
             } else {
@@ -322,17 +323,17 @@ void ggml_cuda_mul_mat_q(
                     GGML_ASSERT(ggml_is_contiguous(norm_weight));
                     GGML_ASSERT(external_norm_scale || (ggml_is_contiguous(norm_scale) &&
                                 ggml_nelements(norm_scale) >= ggml_nrows(src1)));
-                    quantize_mmq_q8_1_rms_cuda(src1_d, (const float *) norm_weight->data,
+                    quantize_mmq_q8_1_rms_cuda((const float *) src1->data, (const float *) norm_weight->data,
                                                external_norm_scale ? external_norm_scale : (const float *) norm_scale->data,
                                                src1_q8_ptr, src0->type,
                                                ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
                 } else if (swiglu_gate) {
                     GGML_ASSERT(ggml_are_same_shape(src1, swiglu_gate));
                     GGML_ASSERT(ggml_is_contiguous(swiglu_gate));
-                    quantize_mmq_q8_1_swiglu_cuda(src1_d, (const float *) swiglu_gate->data, src1_q8_ptr, src0->type,
+                    quantize_mmq_q8_1_swiglu_cuda((const float *) src1->data, (const float *) swiglu_gate->data, src1_q8_ptr, src0->type,
                                                   ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
                 } else {
-                    quantize_mmq_q8_1_cuda(src1_d, nullptr, src1_q8_ptr, src0->type, ne10, s11, s12, s13, ne10_padded,
+                    quantize_mmq_q8_1_cuda(src1->data, src1->type, nullptr, src1_q8_ptr, src0->type, ne10, s11, s12, s13, ne10_padded,
                                            ne11, ne12, ne13, stream);
                 }
             }
