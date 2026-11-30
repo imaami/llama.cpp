@@ -98,9 +98,10 @@ void llama_loop_adapter_load(llama_model & model, const llama_model_params & par
         throw std::runtime_error("incompatible core, coda, rank or pass configuration in loop adapter");
     }
     const int32_t passes = params.loop_passes == 0 ? 3 : params.loop_passes;
-    if (passes < 1 || uint32_t(passes) > adapter->max_passes ||
+    if (passes < 1 || uint32_t(passes) > adapter->trained_passes ||
         uint64_t(passes - 1) * (adapter->core_end - adapter->core_start) + hp.n_layer_all > LLAMA_MAX_LAYERS) {
-        throw std::runtime_error("loop pass count exceeds the model or adapter limit");
+        throw std::runtime_error(format("requested %d loop passes, but this adapter supports 1 through %u trained passes within the model layer limit",
+                                        passes, adapter->trained_passes));
     }
     if (params.loop_cd_omega != -1 && (!std::isfinite(params.loop_cd_omega) || params.loop_cd_omega < 0)) {
         throw std::runtime_error("loop contrast weight must be finite and nonnegative");
