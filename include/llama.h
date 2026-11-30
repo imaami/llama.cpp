@@ -336,6 +336,12 @@ extern "C" {
         // until the drafter and all drafter contexts are destroyed. No head weights are copied.
         const struct llama_model * dspark_head_source;
 
+        const char * loop_adapter; // recurrent Qwen3.8 adapter GGUF, NULL for ordinary inference
+        int32_t loop_passes;       // total core visits, 0 selects the default (3)
+        float loop_cd_omega;       // hidden-space contrast weight, -1 selects the adapter preset, 0 disables
+        bool loop_cd_ref_first;    // compare with the first visit instead of the preceding visit
+
+
         // NULL-terminated list of devices to use for offloading (if NULL, all available devices are used)
         ggml_backend_dev_t * devices;
 

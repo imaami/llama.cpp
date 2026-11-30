@@ -2698,6 +2698,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
             }
         }
     }
+    if (loop) {
+        for (const auto & [buft, bytes] : loop->buffer_sizes) {
+            ret[buft] += bytes;
+        }
+    }
     return ret;
 }
 
@@ -3739,6 +3744,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
 llama_model_params llama_model_default_params() {
     llama_model_params result = {
         /*.dspark_head_source          =*/nullptr,
+        /*.loop_adapter                =*/ nullptr,
+        /*.loop_passes                 =*/ 0,
+        /*.loop_cd_omega               =*/ -1.0f,
+        /*.loop_cd_ref_first           =*/ false,
         /*.devices                     =*/ nullptr,
         /*.tensor_buft_overrides       =*/ nullptr,
         /*.n_gpu_layers                =*/ -1,

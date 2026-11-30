@@ -2970,6 +2970,41 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--loop-adapter"}, "FNAME",
+        "load a recurrent Qwen3.8 adapter GGUF alongside the base model",
+        [](common_params & params, const std::string & value) { params.loop_adapter = value; }
+    ).set_env("LLAMA_ARG_LOOP_ADAPTER"));
+    add_opt(common_arg(
+        {"--loop-passes"}, "N",
+        "total core visits with --loop-adapter (default: 3; 1 runs the base model)",
+        [](common_params & params, int value) {
+            if (value < 1) { throw std::invalid_argument("--loop-passes must be positive"); }
+            params.loop_passes = value;
+        }
+    ).set_env("LLAMA_ARG_LOOP_PASSES"));
+    add_opt(common_arg(
+        {"--loop-cd-omega"}, "F",
+        "hidden-space contrast weight (default: 0.15 at 3+ visits, 0 otherwise; 0 disables)",
+        [](common_params & params, const std::string & value) {
+            size_t end;
+            const float omega = std::stof(value, &end);
+            if (end != value.size() || !std::isfinite(omega) || omega < 0) {
+                throw std::invalid_argument("--loop-cd-omega must be finite and nonnegative");
+            }
+            params.loop_cd_omega = omega;
+        }
+    ).set_env("LLAMA_ARG_LOOP_CD_OMEGA"));
+    add_opt(common_arg(
+        {"--loop-cd-ref"}, "prev|first",
+        "reference core visit for hidden-space contrast (default: prev)",
+        [](common_params & params, const std::string & value) {
+            if (value != "first" && value != "prev") {
+                throw std::invalid_argument("--loop-cd-ref must be prev or first");
+            }
+            params.loop_cd_ref_first = value == "first";
+        }
+    ).set_env("LLAMA_ARG_LOOP_CD_REF"));
+    add_opt(common_arg(
         {"--lora"}, "FNAME",
         "path to LoRA adapter (use comma-separated values to load multiple adapters)",
         [](common_params & params, const std::string & value) {
