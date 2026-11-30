@@ -1093,6 +1093,22 @@ public:
         return metrics;
     }
 
+    json get_loop_adapter_status() const {
+        llama_loop_adapter_info loop;
+        if (!llama_model_get_loop_adapter_info(model_tgt, &loop)) {
+            return nullptr;
+        }
+        return {
+            {"passes",               loop.passes},
+            {"core_start",           loop.core_start},
+            {"core_end",             loop.core_end},
+            {"logical_trunk_layers", llama_model_n_layer(model_tgt)},
+            {"cd_omega",             loop.cd_omega},
+            {"cd_ref",               loop.cd_ref_first ? "first" : "prev"},
+            {"evaluated",            llama_loop_adapter_evaluated(ctx_tgt)},
+        };
+    }
+
     void reset_metrics_bucket() {
         metrics.reset_bucket();
     }
@@ -5721,7 +5737,7 @@ static json get_res_models(const server_context_meta & meta) {
     };
 }
 
-static json get_res_props(const server_context_meta & meta, const common_params & params, bool is_sleeping) {
+static json get_res_props(const server_context_meta & meta, const common_params & params, bool is_sleeping, json loop_adapter) {
     // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
 
     task_params tparams;
@@ -5740,6 +5756,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "model_alias",                 meta.model_name },
         { "model_ftype",                 meta.model_ftype },
         { "model_path",                  meta.model_path },
+        { "loop_adapter",                std::move(loop_adapter) },
         { "modalities",                  json {
             {"vision", meta.has_inp_image},
             {"video",  meta.has_inp_video},
@@ -5955,12 +5972,13 @@ void server_routes::init_routes() {
 
     this->get_props = [this](const server_http_req &) {
         auto res = create_response(true);
-        // note: do NOT use ctx_server here, this endpoint must be accessible during sleep
-        if (queue_tasks.is_sleeping()) {
+        // Inspect the live target under an inflight reference. Polling /props must not wake it.
+        if (queue_tasks.try_acquire_inflight()) {
+            res->queue_awake = &queue_tasks;
+            res->ok(get_res_props(*meta, params, false, ctx_server.get_loop_adapter_status()));
+        } else {
             std::unique_lock<std::mutex> lock(mutex_cache);
             res->ok(cached_props);
-        } else {
-            res->ok(get_res_props(*meta, params, false));
         }
         return res;
     };
@@ -7359,7 +7377,7 @@ void server_routes::update_cached_responses(bool is_sleeping) {
 
     if (is_sleeping) {
         cached_models  = get_res_models(*meta);
-        cached_props   = get_res_props(*meta, params, true);
+        cached_props   = get_res_props(*meta, params, true, nullptr);
         cached_metrics = ctx_server.get_metrics();
 
         should_reset_buckets = false;

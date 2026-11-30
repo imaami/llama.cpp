@@ -3811,6 +3811,15 @@ int32_t llama_model_n_layer_nextn(const llama_model * model) {
     return model->hparams.n_layer_nextn;
 }
 
+bool llama_model_get_loop_adapter_info(const llama_model * model, llama_loop_adapter_info * info) {
+    if (!model->loop || model->no_alloc()) {
+        return false;
+    }
+    const auto & loop = *model->loop;
+    *info = {loop.core_start, loop.core_end, model->hparams.loop_passes, loop.cd_omega, loop.cd_ref_first};
+    return true;
+}
+
 llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
     const auto * dflash = dynamic_cast<const llama_model_dflash *>(model);
     if (dflash == nullptr) {

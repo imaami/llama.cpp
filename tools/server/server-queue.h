@@ -71,6 +71,9 @@ public:
     // the server then stays awake until the caller calls release_inflight()
     void wait_until_no_sleep();
 
+    // Acquire the same inflight reference only if already awake, without waking an idle model.
+    bool try_acquire_inflight();
+
     // let the server sleep again once the caller no longer uses the server state
     void release_inflight();
 
