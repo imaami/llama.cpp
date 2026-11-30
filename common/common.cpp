@@ -1287,6 +1287,17 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     pimpl->model.reset(model);
 
+    llama_loop_adapter_info loop;
+    if (llama_model_get_loop_adapter_info(model, &loop)) {
+        if (loop.passes == 1) {
+            COM_INF("loop adapter '%s': 1 pass, using the base graph\n", params.loop_adapter.c_str());
+        } else {
+            COM_INF("loop adapter loaded '%s': %u passes through layers [%u,%u), %d logical trunk layers, contrast %.3f (%s)\n",
+                    params.loop_adapter.c_str(), loop.passes, loop.core_start, loop.core_end, llama_model_n_layer(model),
+                    loop.cd_omega, loop.cd_ref_first ? "first" : "prev");
+        }
+    }
+
     if (model_only) {
         return;
     }

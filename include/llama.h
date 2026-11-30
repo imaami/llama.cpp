@@ -614,6 +614,11 @@ extern "C" {
     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
 
+    // True once the target context has synchronized a decode containing all configured loop mixers.
+    // A warmup decode counts. Queries do not synchronize or wait for pending work.
+    // Contexts with a custom evaluation callback return false because the callback can stop a graph early.
+    LLAMA_API bool llama_loop_adapter_evaluated(const struct llama_context * ctx);
+
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
     LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
 
@@ -627,6 +632,17 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
+
+    struct llama_loop_adapter_info {
+        uint32_t core_start; // inclusive physical layer
+        uint32_t core_end;   // exclusive physical layer
+        uint32_t passes;     // total visits, including the base visit
+        float    cd_omega;
+        bool     cd_ref_first;
+    };
+
+    // Effective model configuration. Returns false if no loop adapter was loaded.
+    LLAMA_API bool llama_model_get_loop_adapter_info(const struct llama_model * model, struct llama_loop_adapter_info * info);
 
     // Get the model's RoPE frequency scaling factor
     LLAMA_API float llama_model_rope_freq_scale_train(const struct llama_model * model);

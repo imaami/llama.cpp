@@ -13,6 +13,7 @@
 #include "ggml-opt.h"
 
 #include <array>
+#include <atomic>
 #include <map>
 #include <vector>
 
@@ -59,6 +60,7 @@ struct llama_context {
     void sched_reserve();
 
     void synchronize();
+    bool loop_adapter_evaluated() const { return loop_eval_confirmed.load(std::memory_order_relaxed); }
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -527,6 +529,10 @@ private:
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
 
     bool has_evaluated_once = false;
+
+    bool inspect_first_loop_graph = false;
+    int loop_mixers_pending = -1; // count from the first submitted loop graph awaiting synchronization
+    std::atomic<bool> loop_eval_confirmed{false};
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;

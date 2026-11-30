@@ -19,6 +19,18 @@ For a base GGUF with the embedded MTP head, keep `--spec-type draft-mtp --spec-d
 | `--loop-cd-omega F` | Hidden-state contrast strength. Defaults to 0 at one or two visits, 0.15 at three or four. Zero disables contrast. |
 | `--loop-cd-ref prev\|first` | Compare the final visit with the previous or first visit. Defaults to `prev`. They coincide at two visits. |
 
+## Verify the running target
+
+Query the model's `llama-server` instance after a request has produced a token. The read-only endpoint works at any log verbosity and leaves a sleeping model asleep.
+
+```sh
+curl -fsS http://127.0.0.1:8080/props | jq '{is_sleeping, loop_adapter}'
+```
+
+For two passes on Bonsai 2.5, expect `passes: 2`, `logical_trunk_layers: 80` and `evaluated: true`. The execution flag becomes true after the target completes a graph containing all 16 repeated-layer mixers. Startup warmup or an inference probe can set it before your first request. The embedded MTP head runs a separate graph. At one pass the adapter configuration is present and `evaluated` stays false. The field is null when the sidecar is absent or the target is asleep.
+
+At normal server verbosity the startup line includes the sidecar path and effective pass count. For older builds without the `loop_adapter` field, add `--log-verbosity 4` to the launch command. Look for `llama_loop_adapter_load: core [24,40), 2 passes` and `expand_loop_layers: 2 passes through layers [24, 40), 80 logical trunk layers`. The earlier GGUF summary describes the physical model before expansion.
+
 ## Convert the published checkpoint
 
 Run the following in the repository root with the `gguf-py` dependencies, NumPy and safetensors installed.

@@ -134,6 +134,15 @@ void server_queue::release_inflight() {
     n_inflight--;
 }
 
+bool server_queue::try_acquire_inflight() {
+    std::lock_guard<std::mutex> lock(mutex_tasks);
+    if (sleeping) {
+        return false;
+    }
+    ++n_inflight;
+    return true;
+}
+
 void server_queue::terminate() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     running = false;

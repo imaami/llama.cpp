@@ -268,6 +268,9 @@ llama_context::llama_context(
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
 
+    // An eval callback can stop a graph split early while the scheduler still reports success.
+    inspect_first_loop_graph = hparams.loop_passes > 1 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.cb_eval;
+
     cparams.ctx_other = nullptr;
 
     // TODO: more generic
@@ -1027,6 +1030,20 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+
+    if (loop_mixers_pending >= 0) {
+        const auto & hp = model.hparams;
+        const int expected = (hp.loop_end - hp.loop_start) * (hp.loop_passes - 1);
+        if (loop_mixers_pending == expected) {
+            loop_eval_confirmed.store(true, std::memory_order_relaxed);
+            LLAMA_LOG_INFO("%s: loop adapter evaluated: %u core passes, %d/%d repeated-layer mixers in the completed target graph\n",
+                    __func__, hp.loop_passes, loop_mixers_pending, expected);
+        } else {
+            LLAMA_LOG_WARN("%s: loop adapter verification failed: found %d/%d repeated-layer mixers in the completed target graph\n",
+                    __func__, loop_mixers_pending, expected);
+        }
+        loop_mixers_pending = -1;
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -2083,6 +2100,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+
+    if (inspect_first_loop_graph && gtype == LLM_GRAPH_TYPE_DEFAULT) {
+        // Inspect the graph submitted to the backend. Reservations and the separate MTP head do not count.
+        inspect_first_loop_graph = false;
+        loop_mixers_pending = 0;
+        constexpr char mixer_prefix[] = "loop_mixer-";
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            const ggml_tensor * node = ggml_graph_node(gf, i);
+            if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                    std::strncmp(node->name, mixer_prefix, sizeof(mixer_prefix) - 1) == 0) {
+                ++loop_mixers_pending;
+            }
+        }
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -4986,6 +5017,10 @@ uint32_t llama_n_rs_seq(const llama_context * ctx) {
 
 const llama_model * llama_get_model(const llama_context * ctx) {
     return &ctx->get_model();
+}
+
+bool llama_loop_adapter_evaluated(const llama_context * ctx) {
+    return ctx->loop_adapter_evaluated();
 }
 
 enum llama_pooling_type llama_pooling_type(const llama_context * ctx) {
