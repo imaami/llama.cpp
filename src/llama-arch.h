@@ -700,22 +700,22 @@ enum llm_tensor {
     LLM_TENSOR_ATTN_VRES_LAMBDA,
     LLM_TENSOR_POST_ATTN_NORM,
     LLM_TENSOR_POST_MLP_NORM,
-    LLM_TENSOR_PER_LAYER_TOKEN_EMBD,  // gemma3n
-    LLM_TENSOR_PER_LAYER_MODEL_PROJ,  // gemma3n
-    LLM_TENSOR_PER_LAYER_INP_GATE,    // gemma3n
-    LLM_TENSOR_PER_LAYER_PROJ,        // gemma3n
-    LLM_TENSOR_PER_LAYER_PROJ_NORM,   // gemma3n
-    LLM_TENSOR_PER_LAYER_POST_NORM,   // gemma3n
-    LLM_TENSOR_ALTUP_PROJ,            // gemma3n
-    LLM_TENSOR_ALTUP_UNEMBD_PROJ,     // gemma3n
-    LLM_TENSOR_ALTUP_CORRECT_COEF,    // gemma3n
-    LLM_TENSOR_ALTUP_CORRECT_SCALE,   // gemma3n
-    LLM_TENSOR_ALTUP_PREDICT_COEF,    // gemma3n
-    LLM_TENSOR_ALTUP_ROUTER,          // gemma3n
-    LLM_TENSOR_ALTUP_ROUTER_NORM,     // gemma3n
-    LLM_TENSOR_LAUREL_L,              // gemma3n
-    LLM_TENSOR_LAUREL_R,              // gemma3n
-    LLM_TENSOR_LAUREL_POST_NORM,      // gemma3n
+    LLM_TENSOR_PER_LAYER_TOKEN_EMBD, // gemma3n
+    LLM_TENSOR_PER_LAYER_MODEL_PROJ, // gemma3n
+    LLM_TENSOR_PER_LAYER_INP_GATE,   // gemma3n
+    LLM_TENSOR_PER_LAYER_PROJ,       // gemma3n
+    LLM_TENSOR_PER_LAYER_PROJ_NORM,  // gemma3n
+    LLM_TENSOR_PER_LAYER_POST_NORM,  // gemma3n
+    LLM_TENSOR_ALTUP_PROJ,           // gemma3n
+    LLM_TENSOR_ALTUP_UNEMBD_PROJ,    // gemma3n
+    LLM_TENSOR_ALTUP_CORRECT_COEF,   // gemma3n
+    LLM_TENSOR_ALTUP_CORRECT_SCALE,  // gemma3n
+    LLM_TENSOR_ALTUP_PREDICT_COEF,   // gemma3n
+    LLM_TENSOR_ALTUP_ROUTER,         // gemma3n
+    LLM_TENSOR_ALTUP_ROUTER_NORM,    // gemma3n
+    LLM_TENSOR_LAUREL_L,             // gemma3n
+    LLM_TENSOR_LAUREL_R,             // gemma3n
+    LLM_TENSOR_LAUREL_POST_NORM,     // gemma3n
     LLM_TENSOR_SSM_IN,
     LLM_TENSOR_SSM_CONV1D,
     LLM_TENSOR_SSM_X,
@@ -970,6 +970,10 @@ enum llm_tensor {
     LLM_TENSOR_DSPARK_MARKOV_CTX_NORM,
     LLM_TENSOR_ENGRAM_KV,
     LLM_TENSOR_ENGRAM_GATE,
+    LLM_TENSOR_ENGRAM_KV_B,          // hy_v4_flash: bias on the fused key/value projections
+    LLM_TENSOR_ENGRAM_LOOKUP_NORM,   // hy_v4_flash: per-head RMSNorm of the looked-up rows
+    LLM_TENSOR_ENGRAM_PRE_GAMMA,     // hy_v4_flash: scales the normed value before the gate
+    LLM_TENSOR_ENGRAM_HC_SCALE,      // hy_v4_flash: per-hc per-channel additive gate offset
     LLM_TENSOR_DSPARK_LOG_SNR_FC1,
     LLM_TENSOR_DSPARK_LOG_SNR_FC2,
     LLM_TENSOR_DFLY_LAYER_FUSION,

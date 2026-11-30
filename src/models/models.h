@@ -56,6 +56,19 @@ struct llm_build_delta_net_base : public llm_graph_context {
             int64_t              conv_channels,
             int                  il);
 
+    ggml_tensor * build_kda_conv1d(
+            llm_graph_input_rs * inp,
+            ggml_tensor *        conv_states_all,
+            ggml_tensor *        conv_states_seq,
+            int64_t              qkv,
+            ggml_tensor *        x_proj,
+            ggml_tensor *        conv_w,
+            int64_t              d_conv,
+            int64_t              head_dim,
+            int64_t              n_heads,
+            int64_t              n_seq_tokens,
+            int64_t              n_seqs,
+            int                  il);
     // I32 [Kw] = {Kw-1, ..., 0} rollback slot of each conv window, shared by every layer of the graph
     ggml_tensor * rs_slot_rev = nullptr;
 
@@ -2752,11 +2765,6 @@ struct llama_model_inkling2 : public llama_model_base {
         ggml_tensor * inp_out_ids = nullptr;
         ggml_tensor * tau         = nullptr; // log-scaled positions
 
-        // the normalized state stacks of mix(), keyed by their tensors
-        ggml_tensor * mix_stack(const std::vector<ggml_tensor *> & list);
-        std::map<std::vector<ggml_tensor *>, ggml_tensor *> mix_stacks;
-
-        std::map<int64_t, ggml_tensor *> zero_sinks; // by head count
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

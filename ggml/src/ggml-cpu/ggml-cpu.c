@@ -1491,7 +1491,7 @@ UseGgmlGemm1:;
             if (src1->type == GGML_TYPE_F16) {
                 ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) src1_row, (float *) dst_row, ne10);
             } else if (src1->type == GGML_TYPE_BF16) {
-                ggml_cpu_bf16_to_fp32((const ggml_bf16_t *) src1_row, (float *) dst_row, ne10);
+                ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, dst_row, ne10, vec_dot_type);
             } else {
                 from_float((const float *) src1_row, dst_row, ne10);
             }

@@ -332,7 +332,8 @@
 		{@const groupOpen = isGroupExpanded(item)}
 		{@const loop = loopTiming(item)}
 		<ChatMessageToolCallGroup
-			elapsedStartedAt={item === lastItem ? taskStartedAt : null}
+			elapsedEndedAt={loop?.endedAt ?? null}
+			elapsedStartedAt={loop?.startedAt ?? null}
 			executingToolCallId={item.map((i) => sections[i]).findLast(isExecutingCall)?.toolCallId}
 			{isStreaming}
 			onToggle={() => toggleGroupExpanded(item)}
