@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 
 namespace {
@@ -201,10 +202,30 @@ void llama_loop_adapter_load(llama_model & model, const llama_model_params & par
             projection("self_attn.o_proj", q, d);
         }
     }
+    // Fingerprint the actual named tensor bytes as they are read, before folding.
+    // FNV-1a is used only as a compatibility checksum for serialized state.
+    const auto fingerprint = [&](const void * data, size_t size) {
+        const auto * bytes = static_cast<const uint8_t *>(data);
+        for (size_t i = 0; i < size; ++i) {
+            adapter->state_fingerprint ^= bytes[i];
+            adapter->state_fingerprint *= UINT64_C(1099511628211);
+        }
+    };
+    for (const uint32_t value : { uint32_t(passes), adapter->core_start, adapter->core_end, adapter->coda_lora_layers,
+                                  adapter->max_passes, adapter->trained_passes, uint32_t(adapter->cd_ref_first) }) {
+        fingerprint(&value, sizeof(value));
+    }
+    fingerprint(&adapter->lora_alpha, sizeof(adapter->lora_alpha));
+    fingerprint(&adapter->cd_omega,   sizeof(adapter->cd_omega));
+
     const auto read = [&](const sidecar_source & src, std::vector<float> & values) {
         values.resize(ggml_nelements(src.tensor));
         file.seek(src.offset, SEEK_SET);
         file.read_raw(values.data(), ggml_nbytes(src.tensor));
+        if (passes > 1) {
+            fingerprint(src.tensor->name, std::strlen(src.tensor->name) + 1);
+            fingerprint(values.data(), ggml_nbytes(src.tensor));
+        }
         if (params.check_tensors && !ggml_validate_row_data(GGML_TYPE_F32, values.data(), ggml_nbytes(src.tensor))) {
             throw std::runtime_error(std::string("invalid loop tensor data: ") + src.tensor->name);
         }

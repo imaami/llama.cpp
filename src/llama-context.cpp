@@ -14,6 +14,7 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "llama-loop-adapter.h"
 #include "llama-moe-cache.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -4154,12 +4155,35 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
     }
 }
 
+// Ordinary sessions, including the T=1 base-model path, retain their existing wire format.
+static uint32_t state_magic(const llama_model & model, uint32_t base) {
+    return model.hparams.loop_passes > 1 ? base ^ 0x4c4f4f50u : base;
+}
+
+static std::string state_model_id(const llama_model & model, llama_context_type type) {
+    const char * arch = llm_arch_name(model.arch);
+    if (model.hparams.loop_passes == 1) {
+        return arch;
+    }
+    return format("%s:loop-v1:%016" PRIx64 ":%u", arch, model.loop->state_fingerprint, uint32_t(type));
+}
+
+static void require_state_model(llama_io_read_i & io, const llama_model & model, llama_context_type type) {
+    const std::string expected = state_model_id(model, type);
+    std::string saved;
+    io.read_string(saved);
+    if (saved != expected) {
+        throw std::runtime_error(format("incompatible model state '%s' (expected '%s')", saved.c_str(), expected.c_str()));
+    }
+}
+
 static constexpr uint32_t io_magic = 0xaf143cd8;
 
 size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags) {
     llama_io_write_dummy io(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
     try {
-        io.write(&io_magic, sizeof(io_magic));
+        const uint32_t magic = state_magic(model, io_magic);
+        io.write(&magic, sizeof(magic));
         io.write(&seq_id, sizeof(seq_id));
 
         return state_seq_write_data(io, seq_id, flags);
@@ -4178,7 +4202,8 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
     }
 
     try {
-        io->write(&io_magic, sizeof(io_magic));
+        const uint32_t magic = state_magic(model, io_magic);
+        io->write(&magic, sizeof(magic));
         io->write(&seq_id, sizeof(seq_id));
 
         return state_seq_write_data(*io, seq_id, flags);
@@ -4196,7 +4221,7 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
             // read the magic and the src seq_id with the host io, then switch to the device io
             uint32_t magic_read;
             io->read(&magic_read, sizeof(magic_read));
-            if (io_magic != magic_read) {
+            if (state_magic(model, io_magic) != magic_read) {
                 throw std::runtime_error("wrong sequence state magic");
             }
 
@@ -4213,7 +4238,7 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
 
         uint32_t magic_read;
         io->read(&magic_read, sizeof(magic_read));
-        if (io_magic != magic_read) {
+        if (state_magic(model, io_magic) != magic_read) {
             throw std::runtime_error("wrong sequence state magic");
         }
 
@@ -4296,7 +4321,7 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
         const uint32_t magic   = file.read_u32();
         const uint32_t version = file.read_u32();
 
-        if (magic != LLAMA_STATE_SEQ_MAGIC || version != LLAMA_STATE_SEQ_VERSION) {
+        if (magic != state_magic(model, LLAMA_STATE_SEQ_MAGIC) || version != LLAMA_STATE_SEQ_VERSION) {
             LLAMA_LOG_ERROR("%s: unknown (magic, version) for sequence state file: %08x, %08x\n", __func__, magic, version);
             return 0;
         }
@@ -4345,7 +4370,7 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
 size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
     llama_file file(filepath, "wb");
 
-    file.write_u32(LLAMA_STATE_SEQ_MAGIC);
+    file.write_u32(state_magic(model, LLAMA_STATE_SEQ_MAGIC));
     file.write_u32(LLAMA_STATE_SEQ_VERSION);
 
     // save the prompt
@@ -4369,8 +4394,7 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
     {
         LLAMA_LOG_DEBUG("%s: - writing model info\n", __func__);
 
-        const std::string arch_str = llm_arch_name(model.arch);
-        io.write_string(arch_str);
+        io.write_string(state_model_id(model, cparams.ctx_type));
         // TODO: add more model-specific info which should prevent loading the session file if not identical
     }
 
@@ -4389,13 +4413,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     {
         LLAMA_LOG_DEBUG("%s: - reading model info\n", __func__);
 
-        const std::string cur_arch_str = llm_arch_name(model.arch);
-
-        std::string arch_str;
-        io.read_string(arch_str);
-        if (cur_arch_str != arch_str) {
-            throw std::runtime_error(format("wrong model arch: '%s' instead of '%s'", arch_str.c_str(), cur_arch_str.c_str()));
-        }
+        require_state_model(io, model, cparams.ctx_type);
         // TODO: add more info which needs to be identical but which is not verified otherwise
     }
 
@@ -4409,6 +4427,9 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 }
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (model.hparams.loop_passes > 1) {
+        io.write_string(state_model_id(model, cparams.ctx_type));
+    }
     if (memory) {
         memory->state_write(io, seq_id, flags);
     }
@@ -4417,6 +4438,9 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (model.hparams.loop_passes > 1) {
+        require_state_model(io, model, cparams.ctx_type);
+    }
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }

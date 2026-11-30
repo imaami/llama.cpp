@@ -17,6 +17,7 @@ struct llama_loop_adapter {
     uint32_t entry_rank, mixer_rank, lora_rank, coda_lora_rank, coda_lora_layers;
     float lora_alpha, cd_omega;
     bool cd_ref_first;
+    uint64_t state_fingerprint = UINT64_C(14695981039346656037);
 
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr> contexts;
     std::vector<ggml_backend_buffer_ptr> buffers;
