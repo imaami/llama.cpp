@@ -4245,6 +4245,10 @@ common_params common_base_params_to_speculative(const common_params & params) {
     result.pooling_type = LLAMA_POOLING_TYPE_UNSPECIFIED;
 
     if (has_draft) {
+        result.loop_adapter.clear();
+        result.loop_passes = 0;
+        result.loop_cd_omega = -1.0f;
+        result.loop_cd_ref_first = false;
         // default to global devices value
         if (!params_spec.devices.empty()) {
             result.devices           = params_spec.devices;

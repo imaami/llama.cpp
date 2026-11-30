@@ -1698,6 +1698,10 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
         mparams.devices = params.devices.data();
     }
 
+    mparams.loop_adapter      = params.loop_adapter.empty() ? nullptr : params.loop_adapter.c_str();
+    mparams.loop_passes       = params.loop_passes;
+    mparams.loop_cd_omega     = params.loop_cd_omega;
+    mparams.loop_cd_ref_first = params.loop_cd_ref_first;
     mparams.n_gpu_layers    = params.n_gpu_layers;
     mparams.main_gpu        = params.main_gpu;
     mparams.split_mode      = params.split_mode;
