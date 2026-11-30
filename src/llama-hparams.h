@@ -72,6 +72,9 @@ struct llama_hparams {
     uint32_t n_embd;
     uint32_t n_layer_all;
     uint32_t n_layer_nextn = 0;
+    uint32_t loop_start  = 0; // physical trunk layers [loop_start, loop_end)
+    uint32_t loop_end    = 0;
+    uint32_t loop_passes = 1;
     uint32_t n_layer_decision = 0; // trailing blocks that form the decision head
 
     // granite-switch: index of the single-head "router" KV layer that encodes

@@ -2655,7 +2655,60 @@ const float * llama_model::tensor_split() const {
 
 uint32_t llama_model::n_gpu_layers() const {
     // note: plus 1 for the "output" layer
-    return params.n_gpu_layers >= 0 ? params.n_gpu_layers : hparams.n_layer_all + 1;
+    if (params.n_gpu_layers < 0) {
+        return hparams.n_layer_all + 1;
+    }
+    if (hparams.loop_passes == 1) {
+        return params.n_gpu_layers;
+    }
+
+    // Placement is decided for the physical weights before the loop is expanded.
+    const uint32_t extra_passes = hparams.loop_passes - 1;
+    const uint32_t physical = hparams.n_layer_all - extra_passes * (hparams.loop_end - hparams.loop_start);
+    const uint32_t first_gpu = physical + 1 - std::min<uint32_t>(params.n_gpu_layers, physical + 1);
+    const uint32_t loop_gpu = hparams.loop_end - std::clamp(first_gpu, hparams.loop_start, hparams.loop_end);
+    return params.n_gpu_layers + extra_passes * loop_gpu;
+}
+
+void llama_model::expand_loop_layers(uint32_t start, uint32_t end, uint32_t passes) {
+    if (arch != LLM_ARCH_QWEN35 || hparams.loop_end != 0 || passes < 1 || passes > 3 ||
+        start >= end || end > hparams.n_layer()) {
+        throw std::runtime_error("invalid Qwen looping adapter layer schedule");
+    }
+
+    const uint32_t width = end - start;
+    const uint32_t extra = (passes - 1) * width;
+    const uint32_t total = hparams.n_layer_all + extra;
+    if (total > LLAMA_MAX_LAYERS) {
+        throw std::runtime_error("looping adapter exceeds the maximum logical layer count");
+    }
+
+    // Graphs, KV, recurrent state and speculative rollback all index logical visits.
+    // Only the immutable weight pointers and device placement are shared. Copy in
+    // descending order so the original physical descriptors remain available.
+    layers.resize(total);
+    pimpl->dev_layer.resize(total);
+    for (uint32_t il = total; il-- > end;) {
+        const uint32_t ip = il >= end + extra ? il - extra : start + (il - end) % width;
+        layers[il]           = layers[ip];
+        pimpl->dev_layer[il] = pimpl->dev_layer[ip];
+
+        hparams.n_head_arr[il]    = hparams.n_head_arr[ip];
+        hparams.n_head_kv_arr[il] = hparams.n_head_kv_arr[ip];
+        hparams.n_ff_arr[il]      = hparams.n_ff_arr[ip];
+        hparams.is_recr_impl[il]  = hparams.is_recr_impl[ip];
+        hparams.is_swa_impl[il]   = hparams.is_swa_impl[ip];
+        hparams.rope_pattern[il]  = hparams.rope_pattern[ip];
+        hparams.kv_source_impl[il] = il;
+    }
+
+    // The trailing MTP head, if present, follows the expanded trunk.
+    hparams.n_layer_all = total;
+    hparams.loop_start  = start;
+    hparams.loop_end    = end;
+    hparams.loop_passes = passes;
+    LLAMA_LOG_INFO("%s: %u passes through layers [%u, %u), %u logical trunk layers, %u MTP layers\n",
+            __func__, passes, start, end, hparams.n_layer(), hparams.n_layer_nextn);
 }
 
 llama_split_mode llama_model::split_mode() const {
