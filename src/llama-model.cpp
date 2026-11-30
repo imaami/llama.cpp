@@ -2644,17 +2644,17 @@ uint32_t llama_model::n_gpu_layers() const {
 }
 
 void llama_model::expand_loop_layers(uint32_t start, uint32_t end, uint32_t passes) {
-    if (arch != LLM_ARCH_QWEN35 || hparams.loop_end != 0 || passes < 1 || passes > 3 ||
+    if (arch != LLM_ARCH_QWEN35 || hparams.loop_end != 0 || passes < 1 ||
         start >= end || end > hparams.n_layer()) {
         throw std::runtime_error("invalid Qwen looping adapter layer schedule");
     }
 
     const uint32_t width = end - start;
-    const uint32_t extra = (passes - 1) * width;
-    const uint32_t total = hparams.n_layer_all + extra;
-    if (total > LLAMA_MAX_LAYERS) {
+    if (passes - 1 > (LLAMA_MAX_LAYERS - hparams.n_layer_all) / width) {
         throw std::runtime_error("looping adapter exceeds the maximum logical layer count");
     }
+    const uint32_t extra = (passes - 1) * width;
+    const uint32_t total = hparams.n_layer_all + extra;
 
     // Graphs, KV, recurrent state and speculative rollback all index logical visits.
     // Only the immutable weight pointers and device placement are shared. Copy in
