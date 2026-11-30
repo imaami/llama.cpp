@@ -55,6 +55,8 @@ function startTool(toolCall: ToolCall, tool: Tool | undefined, signal?: AbortSig
   let settled = false;
   let wake: (() => void) | undefined;
   const started = performance.now();
+  const startedAt = Date.now();
+  let endedAt = startedAt;
   let duration = 0;
   const notify = () => {
     wake?.();
@@ -66,6 +68,7 @@ function startTool(toolCall: ToolCall, tool: Tool | undefined, signal?: AbortSig
     return tool.execute(toolCall, context);
   }).finally(() => {
     duration = performance.now() - started;
+    endedAt = Date.now();
     settled = true;
     notify();
   });
@@ -83,7 +86,7 @@ function startTool(toolCall: ToolCall, tool: Tool | undefined, signal?: AbortSig
       }
     }
   }
-  return { result, updates, toolCall, elapsed: () => duration };
+  return { result, updates, toolCall, startedAt, endedAt: () => endedAt, elapsed: () => duration };
 }
 
 /**
@@ -325,7 +328,7 @@ async function* run(
       let batchDuration = 0;
       let aborted = false;
       try {
-        for (const { toolCall, result: execution, updates, elapsed } of running) {
+        for (const { toolCall, result: execution, updates, elapsed, startedAt, endedAt } of running) {
           yield* updates();
           let result: ToolResult;
           try {
@@ -339,7 +342,10 @@ async function* run(
           }
           const durationMs = Math.round(result.durationMs ?? elapsed());
           batchDuration = Math.max(batchDuration, durationMs);
-          const timing = {
+          const timing: ToolCallTiming = {
+            startedAt,
+            endedAt: endedAt(),
+            id: toolCall.id,
             duration_ms: durationMs,
             name: toolCall.function.name,
             success: !result.isError,

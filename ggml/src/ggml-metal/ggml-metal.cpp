@@ -9,8 +9,6 @@
 #include "ggml-metal-ops.h"
 #include "ggml-metal-tuning.h"
 
-#include <TargetConditionals.h>
-
 #include <cstdlib>
 #include <mutex>
 #include <string>
@@ -671,7 +669,7 @@ static void ggml_backend_metal_set_n_cb(ggml_backend_t backend, int n_cb) {
 
 // GGML_METAL_N_CB=1..8 overrides the default
 static int ggml_backend_metal_default_n_cb(void) {
-    int n_cb = GGML_METAL_DEFAULT_N_CB;
+    int n_cb = 1;
     if (const char * env = getenv("GGML_METAL_N_CB")) {
         const int v = atoi(env);
         if (v >= 1 && v <= 8) {

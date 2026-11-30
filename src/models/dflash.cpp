@@ -178,8 +178,6 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     const int fc_flags = ml->get_tensor_meta("blk.0.ctx_mix.weight") ? TENSOR_NOT_REQUIRED : 0;
 
     fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, fc_flags);
-    fc_s            = create_tensor(tn(LLM_TENSOR_FC,              "scale"),  { 1 }, TENSOR_NOT_REQUIRED);
-    fc_in_s         = create_tensor(tn(LLM_TENSOR_FC,              "input_scale"), { 1 }, TENSOR_NOT_REQUIRED);
     // DFly replaces the encoder's single hidden_norm with a post-fusion context_norm, so
     // exactly one of the two is present.
     if (is_dfly) {
@@ -296,7 +294,7 @@ ggml_tensor * llama_model_dflash::graph<true>::build_inp_embd_enc() const {
 }
 
 static ggml_tensor * build_fused_context(llm_graph_context & g, const llama_model & model, ggml_tensor * inp) {
-    ggml_tensor * cur = g.build_lora_mm(model.fc, inp, model.fc_s);
+    ggml_tensor * cur = g.build_lora_mm(model.fc, inp);
     g.cb(cur, "fc_out", -1);
 
     if (model.dfly_layer_fusion) {
@@ -495,9 +493,9 @@ ggml_tensor * llama_model_dflash::graph_base::build_inject() {
             cb(ctx_il, "dfly_ctx_layer", il);
         }
 
-        ggml_tensor * Kcur = build_lora_mm(layer.wk, ctx_il, layer.wk_s);
+        ggml_tensor * Kcur = build_lora_mm(layer.wk, ctx_il);
         const bool shared_kv = layer.wv == nullptr;
-        ggml_tensor * Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, ctx_il, layer.wv_s);
+        ggml_tensor * Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, ctx_il);
 
         Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
         Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
@@ -584,6 +582,9 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
         : build_embd_rows(get_tok_embd(*this, model), inp_tokens);
     if (anchor_embd) {
         *anchor_embd = inpL;
+    }
+    if (model.tok_norm && !model.dspark_mask_embd) {
+        inpL = build_norm(inpL, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
     }
     if (hparams.f_embedding_scale != 0.0f) {
         inpL = ggml_scale(ctx0, inpL, hparams.f_embedding_scale);
@@ -827,7 +828,7 @@ static void build_dfly_correction_head(llm_graph_context & g, const llama_model 
         return;
     }
 
-    const auto [output, output_s] = llama_model_dflash::get_lm_head(g, model);
+    ggml_tensor * output = llama_model_dflash::get_lm_head(g, model);
     ggml_tensor * tok_embd = llama_model_dflash::get_tok_embd(g, model);
 
     const size_t hidden_stride = (size_t) block_drafts * hidden->nb[1];
@@ -859,12 +860,12 @@ static void build_dfly_correction_head(llm_graph_context & g, const llama_model 
                 g.build_norm(prev_embd, model.dfly_hc_embed_norm,  NULL, LLM_NORM_RMS, -1), 0);
 
         ggml_tensor * delta = g.build_ffn(z,
-                model.dfly_hc_up,   NULL, NULL,
-                model.dfly_hc_gate, NULL, NULL,
-                model.dfly_hc_down, NULL, NULL,
+                model.dfly_hc_up,   NULL,
+                model.dfly_hc_gate, NULL,
+                model.dfly_hc_down, NULL,
                 NULL, LLM_FFN_SILU, LLM_FFN_PAR, -1);
 
-        ggml_tensor * col = g.build_lora_mm(output, ggml_add(ctx0, h_i, delta), output_s);
+        ggml_tensor * col = g.build_lora_mm(output, ggml_add(ctx0, h_i, delta));
 
         if (col->ne[0] > n_vocab) {
             col = ggml_cont(ctx0, ggml_view_2d(ctx0, col, n_vocab, n_blocks, col->nb[1], 0));

@@ -1562,6 +1562,10 @@ class MODEL_TENSOR(IntEnum):
     DSPARK_MARKOV_CTX_NORM = auto()  # rnn markov head: target feature norm
     ENGRAM_KV              = auto()
     ENGRAM_GATE            = auto()
+    ENGRAM_KV_B            = auto()
+    ENGRAM_LOOKUP_NORM     = auto()
+    ENGRAM_PRE_GAMMA       = auto()
+    ENGRAM_HC_SCALE        = auto()
     # dfly
     DFLY_LAYER_FUSION      = auto()  # per-draft-layer context mixing logits
     DFLY_CTX_NORM          = auto()  # post-fusion context norm
