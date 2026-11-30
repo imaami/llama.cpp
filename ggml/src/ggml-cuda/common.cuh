@@ -1619,9 +1619,6 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
-// defined in internal-ops.cuh
-struct ggml_cuda_internal_async;
-
 // Fused recurrent-state gather for GATED_DELTA_NET. build_rs materialises GET_ROWS(cache, s_copy)
 // into a temp per layer that only the GDN kernel reads; when the graph evaluator can prove that, it
 // skips the GET_ROWS and records the gather here so the kernel reads cache row ids[seq] directly.
@@ -1695,6 +1692,9 @@ struct ggml_cuda_fwht_q8_context {
     }
 };
 
+// defined in internal-ops.cuh
+struct ggml_cuda_internal_async;
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1732,9 +1732,9 @@ struct ggml_backend_cuda_context {
     explicit ggml_backend_cuda_context(int device);
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
-    std::unique_ptr<ggml_cuda_internal_async> internal_async;
     ggml_cuda_gdn_gather_context gdn_gather_context;
     ggml_cuda_fwht_q8_context    fwht_q8_context;
+    std::unique_ptr<ggml_cuda_internal_async> internal_async;
 
     ~ggml_backend_cuda_context();
 

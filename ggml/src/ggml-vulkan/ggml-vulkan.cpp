@@ -10054,7 +10054,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // Fold several query tokens into one GQA row tile, so each K/V block is loaded once per gqa_tok tokens
     uint32_t gqa_tok = 1;
-    static const bool disable_qtok_fold = getenv("GGML_VK_FA_QTOK_FOLD_DISABLE") != nullptr;
+    static const char * pack_gqa = getenv("GGML_VK_FA_GQA_PACK");
+    static const bool force_qtok_fold = pack_gqa && strcmp(pack_gqa, "1") == 0;
+    static const bool disable_qtok_fold = getenv("GGML_VK_FA_QTOK_FOLD_DISABLE") != nullptr ||
+                                          (pack_gqa && strcmp(pack_gqa, "0") == 0);
     if (!disable_qtok_fold && gqa_ratio > 1 && neq1 > 1 && !use_sparse) {
         vk_fa_tuning_params fold_params = tuning_params;
         bool fold_pays = true;
@@ -10066,7 +10069,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             const uint32_t fold_wgs = CEIL_DIV(neq1, fold_tok) * workgroups_y * workgroups_z;
             const uint32_t fold_split = std::max(1u, shader_core_count * 2 / fold_wgs);
             const uint32_t split_blocks = ROUNDUP_POW2(std::max(1u, KV / fold_split), fold_params.block_cols) / fold_params.block_cols;
-            fold_pays = neq1 > tuning_params.block_rows ||
+            fold_pays = force_qtok_fold || neq1 > tuning_params.block_rows ||
                         (CEIL_DIV(neq1, fold_tok) * fold_params.block_rows <= neq1 * tuning_params.block_rows && split_blocks >= 16);
             fold_pays = fold_pays && ggml_vk_flash_attn_scalar_shmem_support(ctx->device, fold_params, HSK, HSV, f32acc, k_type_eff, v_type_eff);
         }

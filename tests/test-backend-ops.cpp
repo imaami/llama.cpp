@@ -1471,7 +1471,7 @@ struct test_case {
             for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != NULL; t = ggml_get_next_tensor(ctx.get(), t)) {
                 // Indexed FA is implemented in the CPU reference kernel, but deliberately
                 // excluded from CPU scheduler placement. Check the other FA inputs as usual.
-                if (backend == backend2 && ggml_flash_attn_ext_bias_is_indexed(t)) {
+                if (backend == backend2 && ggml_flash_attn_ext_has_indexed_bias(t)) {
                     ggml_tensor plain = *t;
                     ggml_flash_attn_ext_set_bias(&plain, nullptr, nullptr);
                     if (ggml_backend_supports_op(backend, &plain)) {
