@@ -166,12 +166,6 @@ ggml_tensor * llama_model_qwen35::graph::loop_row(const std::string & name, int 
     return ggml_view_1d(ctx0, w, w->ne[0], index * w->nb[1]);
 }
 
-ggml_tensor * llama_model_qwen35::graph::loop_condition(const std::string & stem, const char * base) const {
-    ggml_tensor * v = model.loop->tensor(stem + base);
-    v = ggml_add(ctx0, v, loop_row(stem + "_pass", loop_pass_idx));
-    return ggml_add(ctx0, v, loop_row(stem + "_rem", loop_rem_idx));
-}
-
 ggml_tensor * llama_model_qwen35::graph::build_loop_entry(ggml_tensor * anchor, ggml_tensor * previous) const {
     const std::string prefix = "workspace_entry.";
     const auto weight = [&](const char * name) { return model.loop->tensor(prefix + name); };
@@ -180,8 +174,8 @@ ggml_tensor * llama_model_qwen35::graph::build_loop_entry(ggml_tensor * anchor, 
     ggml_tensor * delta = ggml_mul_mat(ctx0, weight("entry_a"), ggml_concat(ctx0, ns, na, 0));
     delta = ggml_mul_mat(ctx0, weight("entry_b"), delta);
 
-    ggml_tensor * gs = ggml_tanh(ctx0, loop_condition(prefix + "g_state", "_base"));
-    ggml_tensor * gm = loop_condition(prefix + "g_mix", "_base");
+    ggml_tensor * gs = loop_row(prefix + "g_state", loop_pass_idx);
+    ggml_tensor * gm = loop_row(prefix + "g_mix", loop_pass_idx);
     ggml_tensor * diff = ggml_sub(ctx0, loop_match_rms(ctx0, ns, anchor), anchor);
     return ggml_add(ctx0, ggml_add(ctx0, anchor, ggml_mul(ctx0, diff, gs)), ggml_mul(ctx0, delta, gm));
 }
@@ -191,10 +185,9 @@ ggml_tensor * llama_model_qwen35::graph::build_loop_mixer(
     const auto weight = [&](const char * name) { return model.loop->tensor(prefix + name); };
     ggml_tensor * u = ggml_mul(ctx0, ggml_rms_norm(ctx0, previous, 1e-5f), weight("norm.weight"));
     ggml_tensor * delta = ggml_mul_mat(ctx0, weight("mix_b"), ggml_mul_mat(ctx0, weight("mix_a"), u));
-    ggml_tensor * dk = ggml_add(ctx0, weight("delta_kappa"), loop_row(prefix + "dkappa_pass", loop_pass_idx));
-    dk = ggml_add(ctx0, dk, loop_row(prefix + "dkappa_rem", loop_rem_idx));
-    ggml_tensor * gamma = loop_condition(prefix + "gamma", "");
-    return ggml_add(ctx0, ggml_mul(ctx0, h, ggml_scale_bias(ctx0, dk, 1.0f, 1.0f)), ggml_mul(ctx0, delta, gamma));
+    ggml_tensor * kappa = loop_row(prefix + "kappa_gate", loop_pass_idx);
+    ggml_tensor * gamma = loop_row(prefix + "gamma_gate", loop_pass_idx);
+    return ggml_add(ctx0, ggml_mul(ctx0, h, kappa), ggml_mul(ctx0, delta, gamma));
 }
 
 ggml_tensor * llama_model_qwen35::graph::add_loop_projection(
@@ -209,12 +202,10 @@ ggml_tensor * llama_model_qwen35::graph::add_loop_projection(
     ggml_tensor * b = model.loop->tensor(prefix + ".lora_b");
     ggml_tensor * low = ggml_mul_mat(ctx0, a, input);
     if (loop_pass_idx >= 0) {
-        ggml_tensor * gate = ggml_add(ctx0, loop_row(prefix + ".pass_delta", loop_pass_idx),
-                                            loop_row(prefix + ".rem_delta",  loop_rem_idx));
-        low = ggml_mul(ctx0, low, ggml_scale_bias(ctx0, gate, 1.0f, 1.0f));
+        low = ggml_mul(ctx0, low, loop_row(prefix + ".rank_gate", loop_pass_idx));
     }
 
-    ggml_tensor * delta = ggml_scale(ctx0, ggml_mul_mat(ctx0, b, low), model.loop->lora_alpha / a->ne[1]);
+    ggml_tensor * delta = ggml_mul_mat(ctx0, b, low);
     cb(delta, (std::string("loop_delta_") + (strrchr(name, '.') + 1)).c_str(), il);
     return ggml_add(ctx0, base, ggml_reshape(ctx0, delta, base));
 }
@@ -286,7 +277,6 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         if (looping && il >= core_end && il < coda_start) {
             const int j    = (il - core_start) % core_size;
             loop_pass_idx  = (il - core_start) / core_size - 1;
-            loop_rem_idx   = hparams.loop_passes - 2 - loop_pass_idx;
             if (j == 0) {
                 // Every mixer in this visit reads the same previous-pass summary.
                 previous = inpL;
@@ -740,6 +730,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_ffn(ggml_tensor * cur, cons
         ggml_tensor * up = add_loop_projection(build_lora_mm(l.ffn_up, cur), cur, "mlp.up_proj", il);
         ggml_tensor * gate = build_lora_mm(l.ffn_gate, cur);
         ggml_tensor * hidden = ggml_swiglu_split(ctx0, gate, up);
+        cb(hidden, "ffn_swiglu", il);
         return add_loop_projection(build_lora_mm(l.ffn_down, hidden), hidden, "mlp.down_proj", il);
     }
 
