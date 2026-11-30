@@ -1057,6 +1057,7 @@ struct llama_model {
     const float * tensor_split() const;
 
     uint32_t n_gpu_layers() const;
+    void expand_loop_layers(uint32_t start, uint32_t end, uint32_t passes);
     llama_split_mode split_mode() const;
     bool no_alloc() const;
 
