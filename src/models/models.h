@@ -3018,10 +3018,8 @@ struct llama_model_qwen35 : public llama_model_base {
     private:
         std::string loop_prefix;
         int loop_pass_idx = -1;
-        int loop_rem_idx  = -1;
 
         ggml_tensor * loop_row(const std::string & name, int index) const;
-        ggml_tensor * loop_condition(const std::string & stem, const char * base) const;
         ggml_tensor * build_loop_entry(ggml_tensor * anchor, ggml_tensor * previous) const;
         ggml_tensor * build_loop_mixer(const std::string & prefix, ggml_tensor * h, ggml_tensor * previous) const;
         ggml_tensor * add_loop_projection(ggml_tensor * base, ggml_tensor * input, const char * name, int il) const;

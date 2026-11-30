@@ -24,10 +24,18 @@ void require_string(const gguf_context * meta, const char * name, const std::str
     }
 }
 
+struct sidecar_source {
+    ggml_tensor * tensor = nullptr;
+    size_t offset = 0;
+};
+
 struct sidecar_tensor {
-    ggml_tensor * src;
+    std::string name;
     ggml_backend_buffer_type_t buft;
-    size_t offset;
+    sidecar_source src, rem, base;
+    float scale = 1.0f;
+    float bias = 0.0f;
+    bool tanh_gate = false;
 };
 
 } // namespace
@@ -116,7 +124,7 @@ void llama_loop_adapter_load(llama_model & model, const llama_model_params & par
     const size_t file_size = file.size();
     const int64_t d = hp.n_embd;
     const int64_t slots = adapter->max_passes - 1;
-    auto require_tensor = [&](uint32_t il, const std::string & name, int64_t n0, int64_t n1 = 1) {
+    auto source = [&](const std::string & name, int64_t n0, int64_t n1) -> sidecar_source {
         const int64_t id = gguf_find_tensor(meta.get(), name.c_str());
         auto * t = ggml_get_tensor(header.get(), name.c_str());
         if (id < 0 || !t || t->type != GGML_TYPE_F32 ||
@@ -128,20 +136,30 @@ void llama_loop_adapter_load(llama_model & model, const llama_model_params & par
         if (data_offset > file_size || offset > file_size - data_offset || ggml_nbytes(t) > file_size - data_offset - offset) {
             throw std::runtime_error("truncated loop adapter tensor: " + name);
         }
-        // Place each sidecar with its physical block even when the base is partially offloaded.
+        return {t, data_offset + offset};
+    };
+    const auto require_tensor = [&](uint32_t il, const std::string & name, int64_t n0, int64_t n1 = 1, float scale = 1.0f) {
         auto buft = ggml_backend_dev_buffer_type(model.dev_layer(il));
-        tensors.push_back({t, buft, data_offset + offset});
+        tensors.push_back({name, buft, source(name, n0, n1), {}, {}, scale});
+        ++counts[buft];
+    };
+
+    // A model's depth is fixed at load time. Store only the effective vector for each visit.
+    const auto require_gate = [&](uint32_t il, const std::string & name, int64_t width,
+                                  const std::string & pass, const std::string & rem, const std::string & base,
+                                  float bias = 0.0f, bool tanh_gate = false) {
+        auto buft = ggml_backend_dev_buffer_type(model.dev_layer(il));
+        const auto base_src = base.empty() ? sidecar_source{} : source(base, width, 1);
+        tensors.push_back({name, buft, source(pass, width, slots), source(rem, width, slots), base_src, 1.0f, bias, tanh_gate});
         ++counts[buft];
     };
 
     const std::string ws = "workspace_entry.";
     const uint32_t start = adapter->core_start, end = adapter->core_end;
-    for (const char * name : { "norm_s.weight", "norm_a.weight", "g_mix_base", "g_state_base" }) {
-        require_tensor(start, ws + name, d);
-    }
-    for (const char * name : { "g_mix_pass", "g_mix_rem", "g_state_pass", "g_state_rem" }) {
-        require_tensor(start, ws + name, d, slots);
-    }
+    require_tensor(start, ws + "norm_s.weight", d);
+    require_tensor(start, ws + "norm_a.weight", d);
+    require_gate(start, ws + "g_mix",   d, ws + "g_mix_pass",   ws + "g_mix_rem",   ws + "g_mix_base");
+    require_gate(start, ws + "g_state", d, ws + "g_state_pass", ws + "g_state_rem", ws + "g_state_base", 0.0f, true);
     require_tensor(start, ws + "entry_a", 2*d, adapter->entry_rank);
     require_tensor(start, ws + "entry_b", adapter->entry_rank, d);
     for (uint32_t il = start; il < end + adapter->coda_lora_layers; ++il) {
@@ -150,12 +168,9 @@ void llama_loop_adapter_load(llama_model & model, const llama_model_params & par
                                          "coda." + std::to_string(il - end) + ".";
         if (core) {
             const std::string mix = block + "mixer.";
-            for (const char * name : { "norm.weight", "gamma", "delta_kappa" }) {
-                require_tensor(il, mix + name, d);
-            }
-            for (const char * name : { "gamma_pass", "gamma_rem", "dkappa_pass", "dkappa_rem" }) {
-                require_tensor(il, mix + name, d, slots);
-            }
+            require_tensor(il, mix + "norm.weight", d);
+            require_gate(il, mix + "gamma_gate", d, mix + "gamma_pass", mix + "gamma_rem", mix + "gamma");
+            require_gate(il, mix + "kappa_gate", d, mix + "dkappa_pass", mix + "dkappa_rem", mix + "delta_kappa", 1.0f);
             require_tensor(il, mix + "mix_a", d, adapter->mixer_rank);
             require_tensor(il, mix + "mix_b", adapter->mixer_rank, d);
         }
@@ -163,10 +178,9 @@ void llama_loop_adapter_load(llama_model & model, const llama_model_params & par
             const auto proj = block + (core ? "layer." : "") + name + ".";
             const uint32_t rank = core ? adapter->lora_rank : adapter->coda_lora_rank;
             require_tensor(il, proj + "lora_a", n_in, rank);
-            require_tensor(il, proj + "lora_b", rank, n_out);
+            require_tensor(il, proj + "lora_b", rank, n_out, adapter->lora_alpha / rank);
             if (core) {
-                require_tensor(il, proj + "pass_delta", rank, slots);
-                require_tensor(il, proj + "rem_delta", rank, slots);
+                require_gate(il, proj + "rank_gate", rank, proj + "pass_delta", proj + "rem_delta", "", 1.0f);
             }
         };
         projection("mlp.up_proj", d, hp.n_ff(il));
@@ -186,6 +200,31 @@ void llama_loop_adapter_load(llama_model & model, const llama_model_params & par
             projection("self_attn.o_proj", q, d);
         }
     }
+    const auto read = [&](const sidecar_source & src, std::vector<float> & values) {
+        values.resize(ggml_nelements(src.tensor));
+        file.seek(src.offset, SEEK_SET);
+        file.read_raw(values.data(), ggml_nbytes(src.tensor));
+        if (params.check_tensors && !ggml_validate_row_data(GGML_TYPE_F32, values.data(), ggml_nbytes(src.tensor))) {
+            throw std::runtime_error(std::string("invalid loop tensor data: ") + src.tensor->name);
+        }
+    };
+
+    // One pass is an exact base-model ablation. It does not need any device-side adapter weights.
+    if (passes == 1) {
+        if (params.check_tensors && !model.no_alloc()) {
+            std::vector<float> data;
+            for (const auto & item : tensors) {
+                for (const auto & src : { item.src, item.rem, item.base }) {
+                    if (src.tensor) {
+                        read(src, data);
+                    }
+                }
+            }
+        }
+        model.loop = std::move(adapter);
+        model.expand_loop_layers(start, end, passes);
+        return;
+    }
     for (const auto & [buft, count] : counts) {
         ggml_context_ptr ctx(ggml_init({ count * ggml_tensor_overhead(), nullptr, true }));
         if (!ctx) {
@@ -194,8 +233,10 @@ void llama_loop_adapter_load(llama_model & model, const llama_model_params & par
         adapter->contexts.emplace(buft, std::move(ctx));
     }
     for (const auto & item : tensors) {
-        ggml_tensor * dst = ggml_dup_tensor(adapter->contexts.at(item.buft).get(), item.src);
-        ggml_set_name(dst, item.src->name);
+        auto * ctx = adapter->contexts.at(item.buft).get();
+        ggml_tensor * dst = item.rem.tensor ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, item.src.tensor->ne[0], passes - 1) :
+                                              ggml_dup_tensor(ctx, item.src.tensor);
+        ggml_set_name(dst, item.name.c_str());
         adapter->tensors.emplace(dst->name, dst);
     }
     for (const auto & [buft, ctx] : adapter->contexts) {
@@ -217,15 +258,34 @@ void llama_loop_adapter_load(llama_model & model, const llama_model_params & par
         adapter->buffers.emplace_back(std::move(buf));
     }
     if (!model.no_alloc()) {
-        std::vector<uint8_t> data;
+        std::vector<float> data, remaining, base;
         for (const auto & item : tensors) {
-            data.resize(ggml_nbytes(item.src));
-            file.seek(item.offset, SEEK_SET);
-            file.read_raw(data.data(), data.size());
-            if (params.check_tensors && !ggml_validate_row_data(GGML_TYPE_F32, data.data(), data.size())) {
-                throw std::runtime_error(std::string("invalid loop tensor data: ") + item.src->name);
+            read(item.src, data);
+            if (item.rem.tensor) {
+                read(item.rem, remaining);
+                if (item.base.tensor) {
+                    read(item.base, base);
+                }
+                const int64_t width = item.src.tensor->ne[0];
+                const int cap = std::max(0, (int) std::min<uint32_t>(passes, adapter->trained_passes) - 2);
+                // Write backwards: deeper extrapolated visits can reuse an earlier unmodified slot.
+                for (int p = passes - 2; p >= 0; --p) {
+                    const int src_p = std::min(p, cap);
+                    const int src_r = std::min(passes - 2 - p, cap);
+                    for (int64_t k = 0; k < width; ++k) {
+                        const float b = item.base.tensor ? base[k] : 0.0f;
+                        const float gate = (b + data[src_p*width + k]) + remaining[src_r*width + k] + item.bias;
+                        data[p*width + k] = item.tanh_gate ? std::tanh(gate) : gate;
+                    }
+                }
+            } else if (item.scale != 1.0f) {
+                // Fold alpha/rank into B. A and B remain shared across all logical visits.
+                for (auto & x : data) {
+                    x *= item.scale;
+                }
             }
-            ggml_backend_tensor_set(adapter->tensor(item.src->name), data.data(), 0, data.size());
+            ggml_tensor * dst = adapter->tensor(item.name);
+            ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
         }
     }
     LLAMA_LOG_INFO("%s: core [%u,%u), %d passes, trained to %u, contrast %.3f (%s)\n",
