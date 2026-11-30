@@ -289,14 +289,11 @@ void llama_loop_adapter_load(llama_model & model, const llama_model_params & par
                     read(item.base, base);
                 }
                 const int64_t width = item.src.tensor->ne[0];
-                const int cap = std::max(0, (int) std::min<uint32_t>(passes, adapter->trained_passes) - 2);
-                // Write backwards: deeper extrapolated visits can reuse an earlier unmodified slot.
-                for (int p = passes - 2; p >= 0; --p) {
-                    const int src_p = std::min(p, cap);
-                    const int src_r = std::min(passes - 2 - p, cap);
+                for (int p = 0; p < passes - 1; ++p) {
+                    const int r = passes - 2 - p;
                     for (int64_t k = 0; k < width; ++k) {
                         const float b = item.base.tensor ? base[k] : 0.0f;
-                        const float gate = (b + data[src_p*width + k]) + remaining[src_r*width + k] + item.bias;
+                        const float gate = (b + data[p*width + k]) + remaining[r*width + k] + item.bias;
                         data[p*width + k] = item.tanh_gate ? std::tanh(gate) : gate;
                     }
                 }
