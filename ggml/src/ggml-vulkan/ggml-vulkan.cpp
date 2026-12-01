@@ -1512,6 +1512,12 @@ static constexpr uint32_t FA_FLAG_BIAS_STAGE = 256;
 // cm1 only: with split-K, each workgroup takes every k_num-th KV block instead of a contiguous range
 static constexpr uint32_t FA_FLAG_KV_INTERLEAVE = 1024;
 
+// CM1 reuses a softmax fragment across 16-column V tiles handled by the same subgroup.
+static bool ggml_vk_fa_reuse_p(const vk_device & device, const vk_fa_tuning_params & params, uint32_t hsv) {
+    return params.path == FA_COOPMAT1 && !params.flip && !params.q_in_regs && hsv > 16 * params.row_split &&
+           device->driver_id == vk::DriverId::eMesaRadv && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
+}
+
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type,
                                                   uint32_t bias_bins, uint32_t gqa_tok) {
@@ -1526,7 +1532,8 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
                      (params.q_in_regs  ? 32 : 0) |
                      (params.flip       ? 64 : 0) |
                      (params.flip_direct ? 128 : 0) |
-                     (use_kv_rows       ? 512 : 0);
+                     (use_kv_rows       ? 512 : 0) |
+                     (ggml_vk_fa_reuse_p(device, params, hsv) ? 1024 : 0);
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
 
@@ -9781,9 +9788,10 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     const uint32_t qstride = hsk_pad / 4 + 2;
     const uint32_t Qf = (params.q_in_regs ? 1 : Br * qstride) * f16vec4;
 
-    const uint32_t psh_stride = Br / 4 + 2;
+    // Match the layout selected for Psh in flash_attn_cm1.comp.
+    const uint32_t psh_size = ggml_vk_fa_reuse_p(device, params, hsv) ? Br * (Bc / 4 + 2) : Bc * (Br / 4 + 2);
     const uint32_t qchunk_stride = 4 * 16 / 4 + 2;
-    const uint32_t Psh = std::max(Bc * psh_stride, params.q_in_regs ? Br * qchunk_stride : 0) * f16vec4;
+    const uint32_t Psh = std::max(psh_size, params.q_in_regs ? Br * qchunk_stride : 0) * f16vec4;
 
     const uint32_t sfshstride = (hsk <= 128) ? (Br + 8) : Br;
     const uint32_t sfsh = Bc * sfshstride * acctype;
@@ -10390,8 +10398,22 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     if (use_dequant_kv) {
-        vk_subbuffer k_dst = ggml_vk_scratch_subbuffer(ctx, dst, 0, k_sz);
-        vk_subbuffer v_dst = ggml_vk_scratch_subbuffer(ctx, dst, v_scratch_offset, v_sz);
+        vk_subbuffer k_dst, v_dst;
+        if (compact_kv) {
+            // Row-list views can gather fewer cells or more batch slices than the physical cache.
+            if (ctx->prealloc_size_x < dequant_kv_sz) {
+                ctx->prealloc_size_x = dequant_kv_sz;
+                ggml_vk_preallocate_buffers(ctx, subctx);
+            }
+            if (ctx->prealloc_x_need_sync) {
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
+            k_dst = { ctx->prealloc_x, 0, k_sz };
+            v_dst = { ctx->prealloc_x, v_scratch_offset, v_sz };
+        } else {
+            k_dst = ggml_vk_scratch_subbuffer(ctx, dst, 0, k_sz);
+            v_dst = ggml_vk_scratch_subbuffer(ctx, dst, v_scratch_offset, v_sz);
+        }
         if (copy_dense_kv) {
             vk_pipeline cp_k = ggml_vk_get_cpy_pipeline(ctx, k, nullptr, k->type);
             vk_pipeline cp_v = ggml_vk_get_cpy_pipeline(ctx, v, nullptr, v->type);
@@ -10588,6 +10610,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                     pc, { workgroups_x, workgroups_y, workgroups_z });
     }
 
+    if (compact_kv) {
+        ctx->prealloc_x_need_sync = true;
+    }
     if (use_mask_opt || use_sparse) {
         ctx->prealloc_y_need_sync = true;
     }
@@ -15281,7 +15306,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             // sigmoid -> scale -> hc_post: the shader computes the post weights from the sigmoid's input
             ggml_tensor * hc_post = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
             ggml_vk_dsv4_hc_post(ctx, compute_ctx, hc_post->src[0], hc_post->src[1], cgraph->nodes[node_idx + 1], hc_post->src[3], hc_post, node);
-        } else if (ctx->num_additional_fused_ops == (int) controller_mix_pattern.size() - 1) {
+            break;
+        }
+        if (ctx->num_additional_fused_ops == (int) controller_mix_pattern.size() - 1) {
             ggml_vk_controller_mix(ctx, compute_ctx, cgraph, node_idx);
             break;
         }
