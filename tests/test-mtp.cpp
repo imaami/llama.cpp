@@ -16,6 +16,61 @@ static void check(bool ok, const char * message) {
     }
 }
 
+// The full MTP head and its cache-only graph must write identical sequence state.
+static void test_kv_only(llama_model * model, ggml_type kv_type) {
+    constexpr int n_tokens = 8;
+    const size_t n_embd = llama_model_n_embd_out(model);
+    std::vector<float> h(n_tokens*n_embd);
+    for (size_t i = 0; i < h.size(); ++i) {
+        h[i] = std::sin((float) i);
+    }
+
+    bool ran_attention = false;
+    auto p = llama_context_default_params();
+    p.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    p.n_ctx = 128;
+    p.n_threads = p.n_threads_batch = 2;
+    p.type_k = p.type_v = kv_type;
+    p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    p.cb_eval_user_data = &ran_attention;
+    p.cb_eval = [](ggml_tensor * t, bool ask, void * data) {
+        if (ask && t->op == GGML_OP_FLASH_ATTN_EXT) {
+            *static_cast<bool *>(data) = true;
+        }
+        return false;
+    };
+    llama_context_ptr ctx(llama_init_from_model(model, p));
+    check(ctx != nullptr, "cache-only MTP context init failed");
+
+    const auto decode = [&](bool output, bool masked) {
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        llama_set_embeddings_nextn(ctx.get(), true, masked);
+        common_batch batch(ctx.get());
+        for (int i = 0; i < n_tokens; ++i) {
+            const int32_t row = batch.add(3 + i, i, 0, output);
+            batch.set_embd_state(row, { h.data() + i*n_embd, 1, n_embd });
+        }
+
+        ran_attention = false;
+        check(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "cache-only MTP decode failed");
+        std::vector<uint8_t> state(llama_state_seq_get_size(ctx.get(), 0));
+        check(!state.empty() && llama_state_seq_get_data(ctx.get(), state.data(), state.size(), 0) == state.size(),
+                "cache-only MTP sequence serialization failed");
+        check(ran_attention == (output || !masked), "wrong MTP attention path");
+        return state;
+    };
+
+    const auto full = decode(true, true);
+    const float * full_h = llama_get_embeddings_nextn(ctx.get());
+    check(full_h != nullptr, "full MTP hidden states missing");
+    const std::vector<float> expected_h(full_h, full_h + h.size());
+    check(decode(false, true) == full, "cache-only MTP sequence state differs");
+    check(decode(false, false) == full, "unmasked MTP sequence state differs");
+    const float * unmasked_h = llama_get_embeddings_nextn(ctx.get());
+    check(unmasked_h && std::equal(expected_h.begin(), expected_h.end(), unmasked_h), "unmasked MTP hidden states differ");
+    printf("cache-only MTP %s: passed\n", ggml_type_name(kv_type));
+}
+
 static void test_embedded_catchup(llama_model * model, bool unified) {
     common_params p;
     p.n_ctx = 512;
@@ -228,6 +283,9 @@ int main(int argc, char ** argv) {
     mp.load_mtp = true;
     llama_model_ptr model(llama_model_load_from_file(argv[1], mp));
     check(model != nullptr, "fixture load failed");
+    for (ggml_type kv_type : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+        test_kv_only(model.get(), kv_type);
+    }
     for (bool unified : { false, true }) {
         test_embedded_catchup(model.get(), unified);
     }
