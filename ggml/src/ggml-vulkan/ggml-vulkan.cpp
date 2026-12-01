@@ -1460,6 +1460,12 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
 // cm2 only: selects the flash_attn_cm2 SPIR-V built with FA_BIAS_STAGE
 static constexpr uint32_t FA_FLAG_BIAS_STAGE = 256;
 
+// CM1 reuses a softmax fragment across 16-column V tiles handled by the same subgroup.
+static bool ggml_vk_fa_reuse_p(const vk_device & device, const vk_fa_tuning_params & params, uint32_t hsv) {
+    return params.path == FA_COOPMAT1 && !params.flip && !params.q_in_regs && hsv > 16 * params.row_split &&
+           device->driver_id == vk::DriverId::eMesaRadv && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
+}
+
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, ggml_type k_type, ggml_type v_type,
                                                   uint32_t bias_bins, uint32_t gqa_tok) {
@@ -1473,7 +1479,8 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
                      (use_sparse        ? 16 : 0) |
                      (params.q_in_regs  ? 32 : 0) |
                      (params.flip       ? 64 : 0) |
-                     (params.flip_direct ? 128 : 0);
+                     (params.flip_direct ? 128 : 0) |
+                     (ggml_vk_fa_reuse_p(device, params, hsv) ? 512 : 0);
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
 
@@ -9466,9 +9473,10 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     const uint32_t qstride = hsk_pad / 4 + 2;
     const uint32_t Qf = (params.q_in_regs ? 1 : Br * qstride) * f16vec4;
 
-    const uint32_t psh_stride = Br / 4 + 2;
+    // Match the layout selected for Psh in flash_attn_cm1.comp.
+    const uint32_t psh_size = ggml_vk_fa_reuse_p(device, params, hsv) ? Br * (Bc / 4 + 2) : Bc * (Br / 4 + 2);
     const uint32_t qchunk_stride = 4 * 16 / 4 + 2;
-    const uint32_t Psh = std::max(Bc * psh_stride, params.q_in_regs ? Br * qchunk_stride : 0) * f16vec4;
+    const uint32_t Psh = std::max(psh_size, params.q_in_regs ? Br * qchunk_stride : 0) * f16vec4;
 
     const uint32_t sfshstride = (hsk <= 128) ? (Br + 8) : Br;
     const uint32_t sfsh = Bc * sfshstride * acctype;
