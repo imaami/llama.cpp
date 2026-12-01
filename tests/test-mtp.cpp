@@ -141,6 +141,24 @@ static void test_embedded_catchup(llama_model * model, bool unified) {
         }
     };
 
+    std::vector<uint8_t> initial_state;
+    for (int pass = 0; pass < 2; ++pass) {
+        feed({ false, false, false });
+        std::vector<uint8_t> state(llama_state_seq_get_size(draft, 0));
+        check(!state.empty() && llama_state_seq_get_data(draft, state.data(), state.size(), 0) == state.size(),
+                "reused MTP sequence serialization failed");
+        if (pass == 0) {
+            initial_state = state;
+        } else {
+            check(state == initial_state, "fresh prompt inherited the previous MTP carrier");
+        }
+        for (auto * ctx : { target.get(), draft, reference }) {
+            llama_memory_clear(llama_get_memory(ctx), true);
+        }
+        pos = 0;
+        std::fill(carry.begin(), carry.end(), 0.0f);
+    }
+
     feed({ false });
     check(llama_memory_seq_pos_max(llama_get_memory(draft), 0) == -1, "text row was not deferred");
     feed({ true, true });
