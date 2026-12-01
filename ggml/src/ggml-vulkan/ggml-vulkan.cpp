@@ -4823,11 +4823,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     const char * ssm_conv_small_env = getenv("GGML_VK_SSM_CONV_SMALL");
     const bool ssm_conv_small = ssm_conv_small_env ? strcmp(ssm_conv_small_env, "1") == 0 : device->architecture == AMD_RDNA4;
-    for (uint32_t i = 0; i < (ssm_conv_small ? 3u : 1u); ++i) {
+    constexpr std::array<uint32_t, 4> token_tiles = {16, 1, 2, 4};
+    for (uint32_t i = 0; i < (ssm_conv_small ? token_tiles.size() : 1u); ++i) {
         // The general tile launches unused token rows during decode. Fill waves with channels instead.
         const uint32_t channels = i == 0 ? 32 : 64;
-        const uint32_t tokens = i == 0 ? 16 : i;
-        const std::string suffix = i == 0 ? "" : "_n" + std::to_string(i);
+        const uint32_t tokens = token_tiles[i];
+        const std::string suffix = i == 0 ? "" : "_n" + std::to_string(tokens);
         ggml_vk_create_pipeline2(device, device->pipeline_ssm_conv_f32[i],           "ssm_conv_f32" + suffix,           ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {channels, tokens, 1}, {channels, tokens, 0, 0}, 1);
         ggml_vk_create_pipeline2(device, device->pipeline_ssm_conv_silu_f32[i],      "ssm_conv_silu_f32" + suffix,      ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {channels, tokens, 1}, {channels, tokens, 0, 1}, 1);
         ggml_vk_create_pipeline2(device, device->pipeline_ssm_conv_bias_silu_f32[i], "ssm_conv_bias_silu_f32" + suffix, ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {channels, tokens, 1}, {channels, tokens, 1, 1}, 1);
@@ -10963,6 +10964,18 @@ static vk_pipeline ggml_vk_conv_halo_pipeline(ggml_backend_vk_context * ctx, con
     return slot;
 }
 
+static uint32_t ggml_vk_ssm_conv_tile(const vk_device & device, const ggml_tensor * x, const ggml_tensor * kernel) {
+    const int64_t n_t = x->ne[0] - kernel->ne[0] + 1;
+    if (n_t == 1 || n_t == 2) {
+        return device->pipeline_ssm_conv_f32[n_t] ? uint32_t(n_t) : 0;
+    }
+    // A verification batch fits within one 64x4 workgroup per channel block.
+    if ((n_t == 3 || n_t == 4) && kernel->ne[0] == 4 && x->ne[1] % 64 == 0 && device->pipeline_ssm_conv_f32[3]) {
+        return 3;
+    }
+    return 0;
+}
+
 static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * dst, ggml_op op) {
     switch (op) {
     case GGML_OP_GET_ROWS:
@@ -11476,8 +11489,7 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         return nullptr;
     case GGML_OP_SSM_CONV:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-            const int64_t n_t = src0->ne[0] - src1->ne[0] + 1;
-            const uint32_t tile = n_t >= 1 && n_t <= 2 && ctx->device->pipeline_ssm_conv_f32[n_t] ? uint32_t(n_t) : 0;
+            const uint32_t tile = ggml_vk_ssm_conv_tile(ctx->device, src0, src1);
             switch (ctx->num_additional_fused_ops) {
                 case 0:  return ctx->device->pipeline_ssm_conv_f32[tile];
                 case 1:  return ctx->device->pipeline_ssm_conv_silu_f32[tile];
@@ -16691,8 +16703,7 @@ static bool ggml_vk_can_fuse_ssm_conv_res_scale(const ggml_backend_vk_context * 
         return false;
     }
     const auto & limits = ctx->device->properties.limits;
-    const int64_t n_t = conv->ne[1];
-    const uint32_t tile = n_t <= 2 && ctx->device->pipeline_ssm_conv_f32[n_t] ? uint32_t(n_t) : 0;
+    const uint32_t tile = ggml_vk_ssm_conv_tile(ctx->device, conv->src[0], conv->src[1]);
     const auto & denoms = ctx->device->pipeline_ssm_conv_res_scale_f32[tile]->wg_denoms;
     for (int j = 0; j < 3; ++j) {
         if (CEIL_DIV(conv->ne[j], denoms[j]) > limits.maxComputeWorkGroupCount[j]) {
