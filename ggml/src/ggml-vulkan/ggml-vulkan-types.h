@@ -1079,11 +1079,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_gated_delta_net_rows[4][3];
     vk_pipeline pipeline_ssm_scan_f32_d128;
     vk_pipeline pipeline_ssm_scan_f32_d256;
-    // [0] = general token tile, [1/2] = one/two-token tiles
-    vk_pipeline pipeline_ssm_conv_f32[3];
-    vk_pipeline pipeline_ssm_conv_silu_f32[3];
-    vk_pipeline pipeline_ssm_conv_bias_silu_f32[3];
-    vk_pipeline pipeline_ssm_conv_res_scale_f32[3];
+    // General (16 tokens), then 1-, 2- and 4-token tiles.
+    vk_pipeline pipeline_ssm_conv_f32[4];
+    vk_pipeline pipeline_ssm_conv_silu_f32[4];
+    vk_pipeline pipeline_ssm_conv_bias_silu_f32[4];
+    vk_pipeline pipeline_ssm_conv_res_scale_f32[4];
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];

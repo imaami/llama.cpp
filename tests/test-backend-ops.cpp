@@ -14421,6 +14421,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_ssm_conv_res_scale(2304, 1, 1));
+    test_cases.emplace_back(new test_ssm_conv_res_scale(1024, 3, 2));
+    test_cases.emplace_back(new test_ssm_conv_res_scale(1024, 4, 2));
     test_cases.emplace_back(new test_ssm_conv_res_scale(1024, 64, 1));
     test_cases.emplace_back(new test_ssm_conv_res_scale(65, 1, 3));
     test_cases.emplace_back(new test_ssm_conv_res_scale(65, 2, 3, 0.0f, false, true));
@@ -14430,9 +14432,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_ssm_conv_res_scale(65, 2, 3, 0.0f, true));
     test_cases.emplace_back(new test_ssm_conv_res_scale(65, 2, 3, 0.0f, false, false, true));
 
-    // Short convolution tiles: channel tails, two-token verification, and general-path boundary.
+    // Short convolution tiles, channel tails and the transition to the general tile.
     for (int64_t d_inner : {63, 65, 10240}) {
-        for (int64_t n_tokens : {1, 2, 3}) {
+        for (int64_t n_tokens : {1, 2, 3, 4, 5}) {
             const std::array<int64_t, 4> a = {3 + n_tokens, d_inner, 2, 1};
             const std::array<int64_t, 4> b = {4, d_inner, 1, 1};
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, a, b));
@@ -17774,6 +17776,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (auto cols : {128, 1024, 4096, 8192, 16384, 32768, 65536, 131072, 200000, 2000000}) {
             test_cases.emplace_back(new test_cumsum(GGML_TYPE_F32, {cols, nrows, 1, 1}));
         }
+    }
+
+    // Bonsai 2.5 verification at two or three draft tokens.
+    for (int64_t tokens : {3, 4}) {
+        test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {3 + tokens, 10240, 1, 1}, {4, 10240, 1, 1}));
     }
 
     // Inkling 2 Mini uses four taps at the KV and residual widths.
