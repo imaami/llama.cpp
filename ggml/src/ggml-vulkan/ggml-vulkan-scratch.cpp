@@ -11,6 +11,10 @@ size_t ggml_vk_scratch_offset(const vk_device & device, size_t nbytes) {
 }
 
 vk_fa_dequant_kv ggml_vk_fa_dequant_kv(const vk_device & device, const ggml_tensor * dst) {
+    // Row-list gathers use shared scratch sized for the logical rows and query batch count.
+    if (dst->src[5]) {
+        return {};
+    }
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * v = dst->src[2];
@@ -48,14 +52,21 @@ vk_fa_dequant_kv ggml_vk_fa_dequant_kv(const vk_device & device, const ggml_tens
     const int64_t qk_ratio = k->ne[2] > 0 ? q->ne[2] / k->ne[2] : 0;
     const bool cm2_dequant_kv = kv >= 4096 && neq1 >= (kv >= 8192 ? 512 : 1024) &&
                                 neq1 * qk_ratio >= (kv >= 8192 ? 4096 : 8192);
+    // Q4_0 transpose regresses at head size 512 on the proprietary RDNA4 driver with 32 KiB of LDS.
+    const bool q4_wide_head = (k->type == GGML_TYPE_Q4_0 || v->type == GGML_TYPE_Q4_0) &&
+                              (HSK > 256 || HSV > 256) && device->architecture == AMD_RDNA4 &&
+                              device->driver_id == vk::DriverId::eAmdProprietary &&
+                              device->properties.limits.maxComputeSharedMemorySize <= 32 * 1024;
     const size_t scratch_ts = kv_raw_strided ? ggml_type_size(k->type) : sizeof(ggml_fp16_t);
-    const bool use = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+    auto pack_fits = [&](const ggml_tensor * t) {
+        const vk_pipeline & pipeline = device->pipeline_dequant_transpose[t->type];
+        return pipeline && CEIL_DIV((uint64_t)ggml_nelements(t), pipeline->wg_denoms[0]) <= device->properties.limits.maxComputeWorkGroupCount[0];
+    };
+    const bool use = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 && !q4_wide_head &&
                      is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                      (uint64_t)ggml_nelements(k) * scratch_ts <= device->properties.limits.maxStorageBufferRange &&
                      (uint64_t)ggml_nelements(v) * scratch_ts <= device->properties.limits.maxStorageBufferRange &&
-                     (kv_raw_strided ||
-                      (device->pipeline_dequant_transpose[k->type] != nullptr &&
-                       device->pipeline_dequant_transpose[v->type] != nullptr)) &&
+                     (kv_raw_strided || (pack_fits(k) && pack_fits(v))) &&
                      (!device->coopmat2 || cm2_dequant_kv) &&
                      // Intel Xe1 regresses, see PR 25494
                      (device->vendor_id != VK_VENDOR_ID_INTEL ||
