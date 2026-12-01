@@ -9653,7 +9653,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         if (tuning_params.path == FA_SCALAR) {
             // the scalar tile size depends on the row count, so size it for all folded rows
             fold_params = get_fa_tuning_params(ctx->device, HSK, HSV, gqa_ratio * neq1, KV, k_type_eff, v_type_eff, f32acc, qk_ratio);
-            // scalar: fold if the unfolded dispatch gets no split_k (more tokens than rows), or if the fold adds no padded rows and each KV split keeps at least 16 blocks
+            // Prefer folding batches wider than the unfolded tile, or non-padding folds with 16+ blocks per KV split.
             const uint32_t fold_tok = std::max(1u, fold_params.block_rows / gqa_ratio);
             const uint32_t fold_wgs = CEIL_DIV(neq1, fold_tok) * workgroups_y * workgroups_z;
             const uint32_t fold_split = std::max(1u, shader_core_count * 2 / fold_wgs);
@@ -9854,10 +9854,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         // Match the shader's per-split block count so no split is empty.
         const uint32_t per_blocks = CEIL_DIV(total_blocks, split_k);
         split_k = CEIL_DIV(total_blocks, per_blocks);
-    } else if (gqa_ratio > 1 && workgroups_x <= Br) {
+    } else if (gqa_ratio > 1) {
         // at least 1: the packed GQA token stores scale the token stride by k_num
         split_k = std::max(1u, shader_core_count * 2 / (workgroups_x * workgroups_y * workgroups_z));
-    } else if (gqa_ratio <= 1) {
+    } else {
         uint32_t total_wgs_no_split = Tr * workgroups_y * workgroups_z;
         if (total_wgs_no_split < shader_core_count * 2) {
             split_k = shader_core_count * 2 / total_wgs_no_split;
