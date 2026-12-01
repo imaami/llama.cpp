@@ -3517,7 +3517,9 @@ ggml_tensor * llm_graph_context::build_attn(
     GGML_ASSERT(v_mla == nullptr);
 
     if (inp->self_k_rot[il]) {
-        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
+        if (q_cur) {
+            q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
+        }
         k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
     }
 
@@ -3532,7 +3534,9 @@ ggml_tensor * llm_graph_context::build_attn(
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
     // expand k later to enable rope fusion which directly writes into k-v cache
-    ggml_build_forward_expand(gf, q_cur);
+    if (q_cur) {
+        ggml_build_forward_expand(gf, q_cur);
+    }
     ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, k_cur);
 
@@ -3559,6 +3563,10 @@ ggml_tensor * llm_graph_context::build_attn(
             ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
         }
 
+        if (!q_cur) {
+            return nullptr;
+        }
+
         k = mctx_cur->get_k(ctx0, il);
         v = mctx_cur->get_v(ctx0, il);
     }
@@ -3583,6 +3591,17 @@ ggml_tensor * llm_graph_context::build_attn(
     }
 
     return cur;
+}
+
+bool llm_graph_context::build_mtp_attn_kv_only(
+        llm_graph_input_attn_kv * inp, ggml_tensor * k_cur, ggml_tensor * v_cur, int il) const {
+    if (cparams.training || n_outputs != 0 || (cparams.embeddings_nextn && !cparams.embeddings_nextn_masked)) {
+        return false;
+    }
+
+    // No query is needed when catch-up only updates this MTP block's cache.
+    build_attn(inp, nullptr, nullptr, nullptr, k_cur, v_cur, nullptr, nullptr, nullptr, 0.0f, il);
+    return true;
 }
 
 static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
