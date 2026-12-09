@@ -10036,10 +10036,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // In GQA layout each query token can gather its own selection. Deep prompts amortize the mask compaction.
     static const char * const prefill_disable = getenv("GGML_VK_FA_SPARSE_PREFILL_DISABLE");
     static const bool disable_sparse_prefill = prefill_disable && strcmp(prefill_disable, "0") != 0;
+    static const char * const q8_prefill_env = getenv("GGML_VK_FA_SPARSE_Q8_PREFILL");
+    static const bool q8_prefill_enabled = q8_prefill_env && strcmp(q8_prefill_env, "1") == 0;
+    // Small prompt batches read quantized K/V directly. Require a larger reduction to offset gather/dequantization.
+    const bool q8_prefill = q8_prefill_enabled && N > 8 && N < 64 && HSK == 256 && HSV == 256 && !bias_indexed &&
+                            k_type_eff == GGML_TYPE_Q8_0 && v_type_eff == GGML_TYPE_Q8_0 &&
+                            (int64_t)KV >= std::max<int64_t>(8192, 32LL * n_kv_max);
     const auto arch = ctx->device->architecture;
-    const bool sparse_prefill = sparse_mask && !disable_sparse_prefill && kv_f16 && tuning_params.path != FA_COOPMAT2 &&
+    const bool sparse_prefill = sparse_mask && !disable_sparse_prefill && tuning_params.path != FA_COOPMAT2 &&
                                 (arch == AMD_RDNA2 || arch == AMD_RDNA3 || arch == AMD_RDNA4) &&
-                                (int64_t) KV >= std::max<int64_t>(4096, 6LL * n_kv_max);
+                                ((kv_f16 && (int64_t)KV >= std::max<int64_t>(4096, 6LL * n_kv_max)) || q8_prefill);
 
     if ((N <= 8 || sparse_prefill) && gqa_group > 1 &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
