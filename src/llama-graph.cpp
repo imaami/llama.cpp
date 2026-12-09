@@ -3647,9 +3647,13 @@ ggml_tensor * llm_graph_context::build_attn(
     return cur;
 }
 
+bool llm_graph_context::mtp_needs_only_kv() const {
+    return !cparams.training && !cparams.embeddings && n_outputs == 0 && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
+}
+
 bool llm_graph_context::build_mtp_attn_kv_only(
         llm_graph_input_attn_kv * inp, ggml_tensor * k_cur, ggml_tensor * v_cur, int il) const {
-    if (cparams.training || n_outputs != 0 || (cparams.embeddings_nextn && !cparams.embeddings_nextn_masked)) {
+    if (!mtp_needs_only_kv()) {
         return false;
     }
 

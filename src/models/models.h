@@ -3238,7 +3238,8 @@ struct llama_model_qwen4exp : public llama_model_base {
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+                           bool   cache_only = false);
 
         // dense self-attention over the cells the QSA mask keeps, or over the per-token lists of sel_rows
         ggml_tensor * build_attn_qsa(
@@ -3253,7 +3254,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
-        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
+        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb, bool cache_only = false);
 
         // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
         // with inp_kpool->n_group > 0: the selected cells per group of n_group tokens in sel_rows [n_res, n_groups]
@@ -3264,7 +3265,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                     ggml_tensor ** sel_rows,
-                            int   il);
+                            int   il,
+                           bool   cache_only);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,

@@ -1496,6 +1496,8 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il) const;
 
+    bool mtp_needs_only_kv() const;
+
     bool build_mtp_attn_kv_only(
             llm_graph_input_attn_kv * inp, ggml_tensor * k_cur, ggml_tensor * v_cur, int il) const;
 

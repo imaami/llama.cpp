@@ -1213,8 +1213,8 @@ static bool mtp_test(const llm_arch arch) {
 // in masked mode, the MTP context returns h_nextn only for the batch entries flagged as outputs
 // the same entries are decoded as one batch with only the last entry flagged, and as a batch without outputs followed
 // by the last entry alone - both must return the h_nextn of the last entry
-// returns the NMSE between the two
-static double check_mtp_masked_rows(llama_model * model, llama_context * ctx_tgt, const std::vector<llama_token> & tokens) {
+// returns the larger NMSE of their hidden states and next-token logits
+static double check_mtp_masked_rows(llama_model * model, llama_context * ctx_tgt, const std::vector<llama_token> & tokens, bool qsa) {
     const uint32_t n_embd   = llama_model_n_embd_out(model);
     const uint32_t n_tokens = 8;
     GGML_ASSERT(tokens.size() > n_tokens);
@@ -1248,11 +1248,12 @@ static double check_mtp_masked_rows(llama_model * model, llama_context * ctx_tgt
 
     // MTP entry k: token k + 1 paired with the target hidden state of token k, as in the speculative catch-up
     common_batch batch_dft(ctx_dft.get());
-    auto decode_dft = [&](uint32_t k0, uint32_t k1, bool output_last) {
+    auto decode_dft = [&](uint32_t k0, uint32_t k1, bool output_last, uint32_t pos_offset = 1) {
         batch_dft.clear();
         for (uint32_t k = k0; k < k1; k++) {
-            const int32_t idx = batch_dft.add(tokens[k + 1], k + 1, 0, output_last && k == k1 - 1);
-            batch_dft.set_embd_state(idx, { h_tgt.data() + (size_t) k*n_embd, 1, n_embd });
+            const uint32_t row = k % n_tokens;
+            const int32_t idx = batch_dft.add(tokens[row + 1], k + pos_offset, 0, output_last && k == k1 - 1);
+            batch_dft.set_embd_state(idx, { h_tgt.data() + (size_t) row*n_embd, 1, n_embd });
         }
         if (llama_process(ctx_dft.get(), LLAMA_PROCESS_TYPE_DECODE, batch_dft.get())) {
             throw std::runtime_error("failed to decode MTP batch");
@@ -1262,6 +1263,10 @@ static double check_mtp_masked_rows(llama_model * model, llama_context * ctx_tgt
     decode_dft(0, n_tokens, true);              // A: 8 entries, only the last flagged
     const float * h_dft = llama_get_embeddings_nextn(ctx_dft.get());
     const std::vector<float> h_batch(h_dft, h_dft + n_embd);
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const float * logits = llama_get_logits_ith(ctx_dft.get(), -1);
+    GGML_ASSERT(logits);
+    const std::vector<float> logits_batch(logits, logits + n_vocab);
 
     llama_memory_clear(llama_get_memory(ctx_dft.get()), true);
     decode_dft(0, n_tokens - 1, false);         // B: 7 entries, none flagged
@@ -1269,7 +1274,33 @@ static double check_mtp_masked_rows(llama_model * model, llama_context * ctx_tgt
     h_dft = llama_get_embeddings_nextn(ctx_dft.get());
     const std::vector<float> h_single(h_dft, h_dft + n_embd);
 
-    return nmse(h_single, h_batch);
+    logits = llama_get_logits_ith(ctx_dft.get(), -1);
+    GGML_ASSERT(logits);
+    const std::vector<float> logits_single(logits, logits + n_vocab);
+    if (qsa) {
+        // At 256 tokens the four-token pools cross a 64-pool padding boundary.
+        // Repeat identically shaped batches: a grown, unused mask must never alias the token IDs.
+        const auto probe_after_growth = [&](bool cache_only) {
+            auto * mem = llama_get_memory(ctx_dft.get());
+            llama_memory_clear(mem, true);
+            for (uint32_t pos = 0; pos < 256; pos += 32) {
+                decode_dft(0, 32, !cache_only, pos);
+            }
+            GGML_ASSERT(llama_memory_seq_rm(mem, 0, 255, -1));
+            decode_dft(0, 1, true, 255);
+            const float * probe = llama_get_logits_ith(ctx_dft.get(), -1);
+            GGML_ASSERT(probe);
+            return std::vector<float>(probe, probe + n_vocab);
+        };
+        const auto full = probe_after_growth(false);
+        const double err = nmse(full, probe_after_growth(true));
+        if (!(err <= 1e-4)) {
+            return err;
+        }
+    }
+
+    const double logits_err = nmse(logits_single, logits_batch);
+    return std::isfinite(logits_err) ? std::max(nmse(h_single, h_batch), logits_err) : logits_err;
 }
 
 static bool moe_mandatory(const llm_arch arch) {
@@ -1735,7 +1766,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         if (gguf_ctx_mtp && dc.split_mode == LLAMA_SPLIT_MODE_LAYER && !dc.host_experts && dc.moe_cache_size == 0) {
                             auto model_and_ctx_mtp = get_model_and_ctx(gguf_ctx_mtp.get(), nullptr, seed, stdev, dc.devs, dc.split_mode,
                                 /*encode*/ false, /*tensor_buft_overrides*/ nullptr, /*moe_cache_size*/ 0, /*load_mtp*/ true);
-                            const double nmse_mtp = check_mtp_masked_rows(model_and_ctx_mtp.first.get(), model_and_ctx_mtp.second.get(), tokens);
+                            const double nmse_mtp = check_mtp_masked_rows(model_and_ctx_mtp.first.get(), model_and_ctx_mtp.second.get(), tokens, arch == LLM_ARCH_QWEN4EXP);
                             snprintf(mtp_str, sizeof(mtp_str), "(%.2e)", nmse_mtp);
                             status_mtp = "\033[1;32mOK\033[0m";
                             if (!(nmse_mtp <= 1e-4)) {
