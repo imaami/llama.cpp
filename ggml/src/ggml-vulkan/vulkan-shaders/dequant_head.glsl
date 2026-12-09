@@ -10,4 +10,12 @@ layout (push_constant) uniform parameter
     uint nel;
 } p;
 
+uint dequant_group_x() {
+#ifdef DEQUANT_TRANSPOSE
+    return gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+#else
+    return gl_WorkGroupID.x;
+#endif
+}
+
 #include "types.glsl"

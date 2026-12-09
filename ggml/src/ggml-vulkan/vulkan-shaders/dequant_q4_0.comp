@@ -11,7 +11,7 @@ layout (binding = 2) readonly buffer R {int data_rows[];};
 #endif
 
 void main() {
-    const uint i = gl_WorkGroupID.x * 4 + gl_LocalInvocationID.x / 64;
+    const uint i = dequant_group_x() * 4 + gl_LocalInvocationID.x / 64;
 
     const uint tid = gl_LocalInvocationID.x % 64;
     const uint il  = tid/32;

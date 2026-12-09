@@ -32,6 +32,35 @@ bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& 
 uint32_t ggml_vk_intel_shader_core_count(const vk::PhysicalDevice& vkdev);
 bool ggml_vk_intel_windows_driver_in_range(uint32_t driver_version, uint32_t lower_major, uint32_t lower_minor, uint32_t upper_major, uint32_t upper_minor);
 
+// Dispatch takes element counts and rounds each axis up to whole workgroups.
+inline constexpr std::array<uint32_t, 3> ggml_vk_fa_pack_elements(uint64_t nel, uint32_t group_elements, uint32_t max_x, uint32_t max_y) {
+    if (!group_elements || !nel || nel > UINT32_MAX) {
+        return {};
+    }
+    if (nel <= uint64_t(group_elements) * max_x) {
+        return { uint32_t(nel), 1, 1 };
+    }
+    const uint32_t groups = CEIL_DIV(uint32_t(nel), group_elements);
+    const uint32_t rows   = CEIL_DIV(groups, max_x);
+    if (rows > max_y) {
+        return {};
+    }
+    // Balance the rows to avoid almost a full extra row of idle workgroups on spill.
+    return { CEIL_DIV(uint32_t(nel), rows), rows, 1 };
+}
+
+// 524288 cells x 2 KV heads x 256 scalars spill from 65535 X groups at 4096 elements per group.
+static_assert(ggml_vk_fa_pack_elements(65535u * 4096, 4096, 65535, 65535)[1] == 1);
+static_assert(ggml_vk_fa_pack_elements(65536u * 4096, 4096, 65535, 65535)[0] == 32768u * 4096);
+static_assert(ggml_vk_fa_pack_elements(65536u * 4096, 4096, 65535, 65535)[1] == 2);
+static_assert(ggml_vk_fa_pack_elements(UINT32_MAX, 4096, 65535, 65535)[1] == 17);
+static_assert(ggml_vk_fa_pack_elements(65536u * 4096, 4096, 65535, 1)[0] == 0);
+
+inline std::array<uint32_t, 3> ggml_vk_fa_pack_elements(const vk_device & device, const vk_pipeline & pipeline, uint64_t nel) {
+    const auto & limit = device->properties.limits.maxComputeWorkGroupCount;
+    return ggml_vk_fa_pack_elements(nel, pipeline ? pipeline->wg_denoms[0] : 0, limit[0], limit[1]);
+}
+
 // shaders
 void ggml_vk_destroy_pipeline(vk::Device& device, vk_pipeline& pipeline);
 vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, uint32_t n_kv_heads, ggml_type k_type, ggml_type v_type, bool f32acc, uint32_t qk_ratio, bool kv_rows, bool allow_flip = true);

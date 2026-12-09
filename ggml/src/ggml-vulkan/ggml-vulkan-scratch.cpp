@@ -59,8 +59,7 @@ vk_fa_dequant_kv ggml_vk_fa_dequant_kv(const vk_device & device, const ggml_tens
                               device->properties.limits.maxComputeSharedMemorySize <= 32 * 1024;
     const size_t scratch_ts = kv_raw_strided ? ggml_type_size(k->type) : sizeof(ggml_fp16_t);
     auto pack_fits = [&](const ggml_tensor * t) {
-        const vk_pipeline & pipeline = device->pipeline_dequant_transpose[t->type];
-        return pipeline && CEIL_DIV((uint64_t)ggml_nelements(t), pipeline->wg_denoms[0]) <= device->properties.limits.maxComputeWorkGroupCount[0];
+        return ggml_vk_fa_pack_elements(device, device->pipeline_dequant_transpose[t->type], ggml_nelements(t))[0] != 0;
     };
     const bool use = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 && !q4_wide_head &&
                      is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
