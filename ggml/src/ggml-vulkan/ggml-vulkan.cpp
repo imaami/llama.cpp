@@ -10009,21 +10009,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
-    if (N <= 8 && gqa_group > 1 &&
-        qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
-        tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, gqa_group, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
-        // Retuning can shrink the tile to fit in shared memory.
-        if (gqa_group <= tuning_params.block_rows) {
-            gqa_ratio = gqa_group;
-            N = gqa_ratio;
-            workgroups_y /= gqa_ratio;
-        }
-    }
-
-    if (gqa_ratio == 1) {
-        tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
-    }
-
     float scale         = 1.0f;
     float max_bias      = 0.0f;
     float logit_softcap = 0.0f;
@@ -10040,6 +10025,31 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const int32_t n_kv_max = mask ? ggml_get_op_params_i32(dst, 4) : 0;
     static const bool disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
     const bool kv_f16 = k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16;
+    const bool sparse_mask = !disable_sparse && !kv_rows && n_kv_max > 0 && nem0 == KV &&
+                             max_bias == 0.0f && logit_softcap == 0.0f;
+    // In GQA layout each query token can gather its own selection. Deep prompts amortize the mask compaction.
+    static const char * const prefill_disable = getenv("GGML_VK_FA_SPARSE_PREFILL_DISABLE");
+    static const bool disable_sparse_prefill = prefill_disable && strcmp(prefill_disable, "0") != 0;
+    const auto arch = ctx->device->architecture;
+    const bool sparse_prefill = sparse_mask && !disable_sparse_prefill && kv_f16 && tuning_params.path != FA_COOPMAT2 &&
+                                (arch == AMD_RDNA2 || arch == AMD_RDNA3 || arch == AMD_RDNA4) &&
+                                (int64_t) KV >= std::max<int64_t>(4096, 6LL * n_kv_max);
+
+    if ((N <= 8 || sparse_prefill) && gqa_group > 1 &&
+        qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
+        tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, gqa_group, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
+        // Retuning can shrink the tile to fit in shared memory.
+        if (gqa_group <= tuning_params.block_rows) {
+            gqa_ratio = gqa_group;
+            N = gqa_ratio;
+            workgroups_y /= gqa_ratio;
+        }
+    }
+
+    if (gqa_ratio == 1) {
+        tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
+    }
+
     // cm2 dense is fast, so it needs a larger reduction to win.
     // With quantized K/V, sparse only breaks even around 16x (measured on RDNA3/RDNA4).
     const int64_t min_ratio = tuning_params.path == FA_COOPMAT2 ? 4 : (kv_f16 ? 2 : 16);
@@ -10048,10 +10058,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         return (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) ||
                (t->nb[1] | t->nb[2] | t->nb[3]) % (4 * sizeof(ggml_fp16_t)) == 0;
     };
-    const bool use_sparse = !kv_rows && !disable_sparse && n_kv_max > 0 && mask &&
-                            max_bias == 0.0f && logit_softcap == 0.0f &&
+    const bool use_sparse = sparse_mask &&
                             (tuning_params.path != FA_COOPMAT2 || (sparse_gather_aligned(k) && sparse_gather_aligned(v))) &&
-                            nem0 == KV &&
                             (int64_t)KV >= std::max<int64_t>(4096, min_ratio * (int64_t)n_kv_max) &&
                             (gqa_ratio > 1 || (tuning_params.path == FA_SCALAR && N == 1));
 
