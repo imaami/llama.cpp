@@ -1142,9 +1142,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+    "TOP_K_ROWS",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1259,9 +1260,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+    "top_k_rows(top_k, score, blocks, tail)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3933,6 +3935,7 @@ struct ggml_tensor * ggml_reshape_4d(
 static struct ggml_tensor * ggml_view_impl(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
+        enum ggml_type        type,
         int                   n_dims,
         const int64_t       * ne,
         const size_t        * nb,
@@ -3940,7 +3943,7 @@ static struct ggml_tensor * ggml_view_impl(
     // a strided view counts its strides from elements that are contiguous along dim 0 of its source
     GGML_ASSERT(nb == NULL || a->nb[0] == ggml_type_size(a->type));
 
-    struct ggml_tensor * result = ggml_new_tensor_impl(ctx, a->type, n_dims, ne, nb, a, offset);
+    struct ggml_tensor * result = ggml_new_tensor_impl(ctx, type, n_dims, ne, nb, a, offset);
     ggml_format_name(result, "%s (view)", a->name);
 
     ggml_set_op_params(result, &offset, sizeof(offset));
@@ -3958,7 +3961,7 @@ struct ggml_tensor * ggml_view_1d(
         struct ggml_tensor  * a,
         int64_t               ne0,
         size_t                offset) {
-    struct ggml_tensor * result = ggml_view_impl(ctx, a, 1, &ne0, NULL, offset);
+    struct ggml_tensor * result = ggml_view_impl(ctx, a, a->type, 1, &ne0, NULL, offset);
 
     return result;
 }
@@ -3975,7 +3978,7 @@ struct ggml_tensor * ggml_view_2d(
     const int64_t ne[2] = { ne0, ne1 };
     const size_t  nb[4] = { ggml_type_size(a->type), nb1, nb1*ne1, nb1*ne1 };
 
-    struct ggml_tensor * result = ggml_view_impl(ctx, a, 2, ne, nb, offset);
+    struct ggml_tensor * result = ggml_view_impl(ctx, a, a->type, 2, ne, nb, offset);
 
     return result;
 }
@@ -3994,7 +3997,7 @@ struct ggml_tensor * ggml_view_3d(
     const int64_t ne[3] = { ne0, ne1, ne2 };
     const size_t  nb[4] = { ggml_type_size(a->type), nb1, nb2, nb2*ne2 };
 
-    struct ggml_tensor * result = ggml_view_impl(ctx, a, 3, ne, nb, offset);
+    struct ggml_tensor * result = ggml_view_impl(ctx, a, a->type, 3, ne, nb, offset);
 
     return result;
 }
@@ -4015,7 +4018,7 @@ struct ggml_tensor * ggml_view_4d(
     const int64_t ne[4] = { ne0, ne1, ne2, ne3 };
     const size_t  nb[4] = { ggml_type_size(a->type), nb1, nb2, nb3 };
 
-    struct ggml_tensor * result = ggml_view_impl(ctx, a, 4, ne, nb, offset);
+    struct ggml_tensor * result = ggml_view_impl(ctx, a, a->type, 4, ne, nb, offset);
 
     return result;
 }
@@ -6981,6 +6984,41 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[4] = extra;
 
     return result;
+}
+
+struct ggml_tensor * ggml_top_k_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * top_k,
+        struct ggml_tensor  * score,
+        struct ggml_tensor  * blocks,
+        struct ggml_tensor  * tail,
+        int32_t               n_kv,
+        int32_t               n_rows,
+        struct ggml_tensor ** mask) {
+    GGML_ASSERT(top_k->type == GGML_TYPE_I32 && score->type == GGML_TYPE_F32);
+    GGML_ASSERT(blocks->type == GGML_TYPE_I32 && tail->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_matrix(top_k) && ggml_is_matrix(score) && ggml_is_matrix(blocks) && ggml_is_matrix(tail));
+    GGML_ASSERT(ggml_is_contiguous(top_k) && ggml_is_contiguous(score) && ggml_is_contiguous(blocks) && ggml_is_contiguous(tail));
+    GGML_ASSERT(top_k->ne[1] == score->ne[1] && top_k->ne[1] == tail->ne[1] && score->ne[0] == blocks->ne[1]);
+    GGML_ASSERT(mask && n_kv > 0 && n_rows > 0 && n_rows % 2 == 0 && blocks->ne[0] > 0);
+    GGML_ASSERT(n_rows >= tail->ne[0] && top_k->ne[0] <= (n_rows - tail->ne[0])/blocks->ne[0]);
+    GGML_ASSERT(top_k->ne[1] <= INT64_MAX / n_rows / 6);
+
+    const int64_t n_queries = top_k->ne[1];
+    const int64_t n = (int64_t) n_rows*n_queries;
+    // The mask starts after all queries' I32 rows. Both views are contiguous for attention.
+    struct ggml_tensor * packed = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n + n/2);
+    packed->op = GGML_OP_TOP_K_ROWS;
+    packed->src[0] = top_k;
+    packed->src[1] = score;
+    packed->src[2] = blocks;
+    packed->src[3] = tail;
+    ggml_set_op_params_i32(packed, 0, n_kv);
+    ggml_set_op_params_i32(packed, 1, n_rows);
+
+    const int64_t ne_mask[] = { n_rows, 1, 1, n_queries };
+    *mask = ggml_view_impl(ctx, packed, GGML_TYPE_F16, 4, ne_mask, NULL, n*sizeof(int32_t));
+    return ggml_view_2d(ctx, packed, n_rows, n_queries, n_rows*sizeof(int32_t), 0);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

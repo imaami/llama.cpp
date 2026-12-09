@@ -1,0 +1,62 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint n_kv;
+    uint n_rows;
+    uint n_top;
+    uint n_pool;
+    uint pool_width;
+    uint n_tail;
+    uint mask_offset; // relative to the start of the packed destination, in 32-bit words
+
+    uint top_offset;
+    uint score_offset;
+    uint block_offset;
+    uint tail_offset;
+    uint dst_offset;
+} pc;
+
+layout(binding = 0, std430) readonly buffer Top    { int  top[];    };
+layout(binding = 1, std430) readonly buffer Scores { uint scores[]; };
+layout(binding = 2, std430) readonly buffer Blocks { int  blocks[]; };
+layout(binding = 3, std430) readonly buffer Tail   { int  tail[];   };
+layout(binding = 4, std430) writeonly buffer Dst   { uint dst[];    };
+
+int physical_row(uint token, uint slot) {
+    const uint n_block_rows = pc.n_top * pc.pool_width;
+    int row = -1;
+    if (slot < n_block_rows) {
+        const int pool = top[pc.top_offset + token * pc.n_top + slot / pc.pool_width];
+        if (uint(pool) >= pc.n_pool) {
+            return -1;
+        }
+        // score > -infinity. Inspecting the bits also rejects NaNs with fast float controls.
+        const uint score = scores[pc.score_offset + token * pc.n_pool + uint(pool)];
+        if (score == 0xff800000u || (score & 0x7fffffffu) > 0x7f800000u) {
+            return -1;
+        }
+        row = blocks[pc.block_offset + uint(pool) * pc.pool_width + slot % pc.pool_width];
+    } else if (slot - n_block_rows < pc.n_tail) {
+        row = tail[pc.tail_offset + token * pc.n_tail + slot - n_block_rows];
+    }
+    return uint(row) < pc.n_kv ? row : -1;
+}
+
+void main() {
+    const uint slot = 2u * gl_GlobalInvocationID.x;
+    if (slot >= pc.n_rows) {
+        return;
+    }
+    const uint token = gl_WorkGroupID.y;
+    const uint i = token * pc.n_rows + slot;
+
+    const int a = physical_row(token, slot);
+    const int b = physical_row(token, slot + 1u);
+    dst[pc.dst_offset + i] = uint(a);
+    dst[pc.dst_offset + i + 1u] = uint(b);
+    // Each invocation owns both halves of a mask word. Valid entries receive +0, padding receives -inf.
+    dst[pc.dst_offset + pc.mask_offset + i / 2u] =
+        (a < 0 ? 0x0000fc00u : 0u) | (b < 0 ? 0xfc000000u : 0u);
+}

@@ -3241,7 +3241,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il,
                            bool   cache_only = false);
 
-        // dense self-attention over the cells the QSA mask keeps, or over the per-token lists of sel_rows
+        // dense self-attention over the cells the QSA mask keeps, or over the row lists in sel_rows
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
                     ggml_tensor * q_cur,

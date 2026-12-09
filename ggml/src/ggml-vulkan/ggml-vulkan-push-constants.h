@@ -275,6 +275,21 @@ struct vk_op_dsv4_hc_post_push_constants {
     float    gate_scale_out;
 };
 
+struct vk_op_top_k_rows_push_constants {
+    uint32_t n_kv;
+    uint32_t n_rows;
+    uint32_t n_top;
+    uint32_t n_pool;
+    uint32_t pool_width;
+    uint32_t n_tail;
+    uint32_t mask_offset;
+    uint32_t top_offset;
+    uint32_t score_offset;
+    uint32_t block_offset;
+    uint32_t tail_offset;
+    uint32_t dst_offset;
+};
+
 struct vk_op_top_k_mask_push_constants {
     uint32_t n_kv;
     uint32_t n_top;

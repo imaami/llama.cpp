@@ -12112,6 +12112,38 @@ void ggml_compute_forward_dsv4_hc_post(
     }
 }
 
+// ggml_compute_forward_top_k_rows_packed
+
+void ggml_compute_forward_top_k_rows_packed(const ggml_compute_params * params, ggml_tensor * dst) {
+    const int32_t * picks  = (const int32_t *) dst->src[0]->data;
+    const float   * scores = (const float   *) dst->src[1]->data;
+    const int32_t * blocks = (const int32_t *) dst->src[2]->data;
+    const int32_t * tail   = (const int32_t *) dst->src[3]->data;
+
+    const int64_t n_top = dst->src[0]->ne[0], n_queries = dst->src[0]->ne[1];
+    const int64_t n_pools = dst->src[1]->ne[0], width = dst->src[2]->ne[0], n_tail = dst->src[3]->ne[0];
+    const int32_t n_kv = ggml_get_op_params_i32(dst, 0), n_rows = ggml_get_op_params_i32(dst, 1);
+    const int64_t n_picked = n_top*width, n = n_rows*n_queries;
+    int32_t * rows = (int32_t *) dst->data;
+    ggml_fp16_t * mask = (ggml_fp16_t *) (rows + n);
+    const int64_t chunk = (n + params->nth - 1)/params->nth;
+    for (int64_t i = params->ith*chunk; i < std::min(n, (params->ith + 1)*chunk); ++i) {
+        const int64_t q = i/n_rows, col = i%n_rows;
+        int32_t cell = -1;
+        if (col < n_picked) {
+            const int32_t pick = picks[q*n_top + col/width];
+            if (pick >= 0 && pick < n_pools && scores[q*n_pools + pick] > -INFINITY) {
+                cell = blocks[(int64_t) pick*width + col%width];
+            }
+        } else if (col < n_picked + n_tail) {
+            cell = tail[q*n_tail + col - n_picked];
+        }
+        const bool valid = cell >= 0 && cell < n_kv;
+        rows[i] = valid ? cell : -1;
+        mask[i] = valid ? 0 : 0xfc00; // +0 or -inf in IEEE binary16
+    }
+}
+
 // ggml_compute_forward_top_k_mask
 
 void ggml_compute_forward_top_k_mask(

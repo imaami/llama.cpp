@@ -440,6 +440,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_TOP_K_ROWS,
+
         GGML_OP_COUNT,
     };
 
@@ -2627,6 +2629,20 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // Expand top_k [n_top,n_queries] through blocks [n_members,n_pools], then append tail [n_tail,n_queries].
+    // Picks with score [n_pools,n_queries] <= -inf or NaN, out-of-range indices and padding map to row -1.
+    // Inputs are contiguous. n_rows is even and covers all picked members and tail slots.
+    // Returns I32 rows [n_rows,n_queries] and their F16 mask [n_rows,1,1,n_queries], views of one allocation.
+    GGML_API struct ggml_tensor * ggml_top_k_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * tail,
+            int32_t               n_kv,
+            int32_t               n_rows,
+            struct ggml_tensor ** mask);
 
     // custom operators
 

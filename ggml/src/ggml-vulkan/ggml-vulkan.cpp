@@ -4558,6 +4558,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32,       "dsv4_hc_post_f32",       dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_nocomb_f32,"dsv4_hc_post_nocomb_f32",dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 0 }, 1);
 
+    ggml_vk_create_pipeline(device, device->pipeline_top_k_rows, "top_k_rows", top_k_rows_len, top_k_rows_data,
+            "main", 5, sizeof(vk_op_top_k_rows_push_constants), {64, 1, 1}, {}, 1);
     const uint32_t top_k_mask_wg = std::min({256u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f16, "top_k_mask_f16", top_k_mask_f16_len, top_k_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f32, "top_k_mask_f32", top_k_mask_f32_len, top_k_mask_f32_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
@@ -8962,6 +8964,34 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
     init_pushconst_tensor_offsets(ctx, pc, x, residual, p_src, comb, dst);
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, r_buf, p_buf, c_buf, d_buf }, pc, { n_embd, n_tokens, 1 });
+}
+
+static void ggml_vk_top_k_rows(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
+    const auto * top    = dst->src[0];
+    const auto * scores = dst->src[1];
+    const auto * blocks = dst->src[2];
+    const auto * tail   = dst->src[3];
+    const uint32_t n_rows   = (uint32_t) ggml_get_op_params_i32(dst, 1);
+    const uint32_t n_tokens = (uint32_t) top->ne[1];
+
+    vk_pipeline pipeline = ctx->device->pipeline_top_k_rows;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    // Every binding uses 32-bit words. The trailing mask occupies half as many words as the rows.
+    const auto offset = [&](const ggml_tensor * t) -> uint32_t {
+        return ggml_is_empty(t) ? 0 : get_misalign_bytes(ctx, t) / sizeof(uint32_t);
+    };
+    const vk_op_top_k_rows_push_constants pc = {
+        (uint32_t) ggml_get_op_params_i32(dst, 0), n_rows, (uint32_t) top->ne[0], (uint32_t) scores->ne[0],
+        (uint32_t) blocks->ne[0], (uint32_t) tail->ne[0], n_rows * n_tokens,
+        offset(top), offset(scores), offset(blocks), offset(tail), offset(dst),
+    };
+
+    // Empty selections or tails are never read; Vulkan still requires a valid descriptor for each binding.
+    const auto binding = [&](const ggml_tensor * t) { return ggml_vk_tensor_subbuffer(ctx, ggml_is_empty(t) ? dst : t, true); };
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {
+        binding(top), binding(scores), binding(blocks), binding(tail), binding(dst),
+    }, pc, { n_rows / 2, n_tokens, 1 });
 }
 
 void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
@@ -15591,6 +15621,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
 
+    case GGML_OP_TOP_K_ROWS:
+        ggml_vk_top_k_rows(ctx, compute_ctx, node);
+        break;
+
     case GGML_OP_TOP_K_MASK:
         ggml_vk_top_k_mask(ctx, compute_ctx, node);
 
@@ -19391,6 +19425,26 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     }
                 }
                 return true;
+            }
+        case GGML_OP_TOP_K_ROWS:
+            {
+                const auto & limits = device->properties.limits;
+                const int32_t n_rows = ggml_get_op_params_i32(op, 1);
+                if (n_rows <= 0 || (n_rows & 1) != 0 ||
+                    CEIL_DIV((uint32_t) n_rows / 2, 64u) > limits.maxComputeWorkGroupCount[0] ||
+                    op->src[0]->ne[1] > limits.maxComputeWorkGroupCount[1]) {
+                    return false;
+                }
+                // Aligned-down descriptors can span up to one extra alignment unit for tensor views.
+                const size_t max_bytes = limits.maxStorageBufferRange - (limits.minStorageBufferOffsetAlignment - 1);
+                const ggml_tensor * tensors[] = { op, op->src[0], op->src[1], op->src[2], op->src[3] };
+                for (const ggml_tensor * t : tensors) {
+                    if (!ggml_is_contiguous(t) || ggml_nbytes(t) > max_bytes ||
+                        t->view_offs % sizeof(uint32_t) != 0) {
+                        return false;
+                    }
+                }
+                return true; // input types, shapes and packed destination size are checked by ggml_top_k_rows()
             }
         case GGML_OP_TOP_K_MASK:
             {

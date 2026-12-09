@@ -853,6 +853,43 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
 
+// Selected-row layout from ggml-org/llama.cpp PR 33682 (Miles Coviello).
+// A negative physical row and a -infinity mask entry denote an invisible or padded cell.
+static constexpr int64_t qsa_row_alignment = 256;
+
+static bool qwen4_vk_can_use_decode_rows(ggml_context * ctx, const llama_model & model,
+        const llama_cparams & cparams, const llama_kv_cache_context * cache,
+        int il, uint32_t n_head, uint32_t n_tokens, uint32_t n_sel) {
+    if (!cparams.flash_attn || !cparams.offload_kqv ||
+        cparams.n_seq_max != 1 || n_tokens > 8 || cparams.training) {
+        return false;
+    }
+    const int64_t n_rows = GGML_PAD((int64_t) n_sel, qsa_row_alignment);
+    const uint32_t n_kv = cache->get_n_kv();
+    if (n_kv > INT32_MAX || n_kv < 4*n_rows || cache->type_k() != cache->type_v() ||
+        (cache->type_k() != GGML_TYPE_Q8_0 && cache->type_k() != GGML_TYPE_Q4_0)) {
+        return false;
+    }
+
+    ggml_backend_dev_t dev = model.dev_layer(il);
+    if (!dev || strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "Vulkan") != 0) {
+        return false;
+    }
+
+    // Probe with the cache views actually used by this layer. Each query is a separate slice.
+    ggml_tensor * k = ggml_permute(ctx, cache->get_k(ctx, il), 0, 2, 1, 3);
+    ggml_tensor * v = ggml_permute(ctx, cache->get_v(ctx, il), 0, 2, 1, 3);
+    if (k->ne[3] != 1 || v->ne[3] != 1 || k->ne[0] != v->ne[0] || k->ne[1] != v->ne[1]) {
+        return false;
+    }
+    ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, k->ne[0], 1, n_head, n_tokens);
+    ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_rows, 1, 1, n_tokens);
+    ggml_tensor * rows = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_rows, n_tokens);
+    ggml_tensor * attn = ggml_flash_attn_ext_rows(ctx, q, k, v, mask, rows, 1.0f, 0.0f, 0.0f);
+    ggml_prec_set_acc(attn, GGML_PREC_F32);
+    return ggml_backend_dev_supports_op(dev, attn);
+}
+
 // the cells that ggml_top_k_mask keeps, as one list per group of n_group rows for ggml_flash_attn_ext_rows
 // internal op "ggml_internal_top_k_rows", see ggml_compute_forward_top_k_rows in ggml-cpu/ops.cpp
 //
@@ -979,6 +1016,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     // keep the cells of the live picked pools and the tail, -inf elsewhere
     // all retained cells are in the token's sequence, so the kq_mask is not needed
+    // Let the generic row-list probe exercise its own ops. Vulkan decode has a separate
+    // per-layer capability check and can still use packed rows when that probe fails.
+    if (!cparams.auto_fkvr && qwen4_vk_can_use_decode_rows(ctx0, model, cparams, mctx_hyb->get_attn(),
+            il, n_head, n_tokens, inp_kpool->n_sel)) {
+        const int32_t n_rows = GGML_PAD(inp_kpool->n_sel, qsa_row_alignment);
+        ggml_tensor * mask;
+        ggml_tensor * rows = ggml_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs,
+                inp_kpool->tail_idxs, inp_kpool->n_kv, n_rows, &mask);
+        // Keep the existing mask path if this layer's device cannot produce the compact inputs.
+        if (ggml_backend_dev_supports_op(model.dev_layer(il), rows->view_src)) {
+            *sel_rows = rows;
+            cb(rows, "indexer_sel_rows", il);
+            return mask;
+        }
+    }
+
     if (inp_kpool->n_group > 0) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
@@ -1116,31 +1169,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur = nullptr;
-    if (sel_rows) {
-        // one slice per group of tokens over the group's list of cells, K/V are shared by the slices
-        const int64_t n_group  = sel->ne[1]/sel_rows->ne[1];
-        const int64_t n_tokens = q->ne[2];
+    // The packed Vulkan op already returns one 4D mask slice per query. The generic op
+    // returns a 2D mask over the grouped queries and requires the padded query layout.
+    const bool grouped_rows = sel_rows && sel_rows->op == GGML_OP_CUSTOM;
+    const int64_t n_queries = q->ne[2];
+    if (grouped_rows) {
+        const int64_t n_group = sel->ne[1]/sel_rows->ne[1];
         GGML_ASSERT(k->ne[3] == 1 && sel->ne[1] == n_group*sel_rows->ne[1]);
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], n_group, 1, sel_rows->ne[1]);
-        cb(sel, "kq_mask_qsa", il);
-
-        // pad the queries to whole groups, the padding rows see no cells and are dropped
-        // decode pads by 0 rows: every graph then has the nodes of the reserved prompt graph and reuses its allocation,
-        // where a view of q in place of the pad would let q's memory be reused before the attention reads it
-        q = ggml_pad(ctx0, q, 0, 0, n_group*sel_rows->ne[1] - n_tokens, 0);
+        // Keep the reservation graph's query allocation even when the last group needs no padding.
+        q = ggml_pad(ctx0, q, 0, 0, n_group*sel_rows->ne[1] - n_queries, 0);
         cb(q, "q_qsa", il);
-
-        cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
-        cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
-    } else {
-        // the selection replaces the kq_mask: split it into the streams of the K view
+    } else if (!sel_rows) {
         const int64_t n_stream = k->ne[3];
         GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
-        cb(sel, "kq_mask_qsa", il);
+    }
+    cb(sel, "kq_mask_qsa", il);
 
-        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr,
+            sel_rows ? 0 : n_sel, kq_scale, il);
+    if (grouped_rows) {
+        cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_queries, cur->nb[1], 0);
     }
     cb(cur, "kqv_out", il);
 

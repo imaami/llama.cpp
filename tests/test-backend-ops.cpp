@@ -12828,6 +12828,94 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// Check both typed views against literals, including padding past the first 128-row Vulkan tile.
+struct test_top_k_rows_compact : public test_case {
+    const int n_queries;
+    static constexpr int n_top = 35, n_pool = 40, n_kv = 32, n_rows = 148;
+    explicit test_top_k_rows_compact(int n_queries) : n_queries(n_queries) {}
+
+    std::string op_desc(ggml_tensor *) override { return "TOP_K_ROWS"; }
+    std::string vars() override { return VAR_TO_STR(n_queries); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * picks  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_top, n_queries);
+        ggml_tensor * scores = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pool, n_queries);
+        ggml_tensor * blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_pool);
+        ggml_tensor * tail   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, n_queries);
+        ggml_set_name(picks, "picks");
+        ggml_set_name(scores, "scores");
+        ggml_set_name(blocks, "blocks");
+        ggml_set_name(tail, "tail");
+
+        ggml_tensor * mask;
+        ggml_tensor * rows = ggml_top_k_rows(ctx, picks, scores, blocks, tail, n_kv, n_rows, &mask);
+        add_sentinel(ctx);
+        GGML_ASSERT(rows->type == GGML_TYPE_I32 && rows->ne[0] == n_rows && rows->ne[1] == n_queries);
+        GGML_ASSERT(mask->type == GGML_TYPE_F16 && mask->ne[0] == n_rows && mask->ne[1] == 1 &&
+                    mask->ne[2] == 1 && mask->ne[3] == n_queries);
+
+        const int n = n_rows*n_queries;
+        return ggml_concat(ctx, ggml_cast(ctx, ggml_reshape_1d(ctx, rows, n), GGML_TYPE_F32),
+                                ggml_cast(ctx, ggml_reshape_1d(ctx, mask, n), GGML_TYPE_F32), 0);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        const int32_t pick_cycle[] = {1, 2, 3, 4, 0, n_pool, -1};
+        std::vector<int32_t> picks(n_top*n_queries);
+        std::vector<float> scores(n_pool*n_queries, -0.5f);
+        std::vector<int32_t> tail(3*n_queries);
+        for (int q = 0; q < n_queries; ++q) {
+            for (int i = 0; i < n_top; ++i) {
+                picks[q*n_top + i] = pick_cycle[(i + q) % 7];
+            }
+            scores[q*n_pool + 1] = INFINITY;
+            scores[q*n_pool + 2] = -INFINITY;
+            scores[q*n_pool + 3] = NAN;
+            scores[q*n_pool + 4] = 0.0f;
+            tail[3*q]     = n_kv - 1 - q;
+            tail[3*q + 1] = n_kv;
+            tail[3*q + 2] = -1;
+        }
+        // Block 0 overlaps block 1. Block 4 has two invalid member cells.
+        const int32_t members[5][4] = {{7, 0, 9, 3}, {17, 3, 14, 2}, {25, 6, 31, 9},
+                                      {13, 0, 31, 2}, {26, 16, -7, n_kv}};
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "picks"),  picks.data(), 0, picks.size()*sizeof(int32_t));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "scores"), scores.data(), 0, scores.size()*sizeof(float));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "blocks"), members, 0, sizeof(members));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "tail"), tail.data(), 0, tail.size()*sizeof(int32_t));
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        const int plane = n_queries*n_rows;
+        if (n != (size_t) (2*plane)) {
+            return test_case::err(a, b, n);
+        }
+        // The expected four output slots for each successive pick in the cycle above.
+        const int32_t selected[7][4] = {{17, 3, 14, 2}, {-1,-1,-1,-1}, {-1,-1,-1,-1},
+                                       {26,16,-1,-1}, {7, 0, 9, 3}, {-1,-1,-1,-1}, {-1,-1,-1,-1}};
+        for (int q = 0; q < n_queries; ++q) {
+            for (int i = 0; i < n_rows; ++i) {
+                int row = -1;
+                if (i < 4*n_top) {
+                    row = selected[(i/4 + q) % 7][i % 4];
+                } else if (i == 4*n_top) {
+                    row = n_kv - 1 - q;
+                }
+                const int idx = q*n_rows + i;
+                const float mask = row >= 0 ? 0.0f : -INFINITY;
+                for (const float * out : {a, b}) {
+                    if (out[idx] != row || out[plane + idx] != mask ||
+                        std::signbit(out[plane + idx]) != std::signbit(mask)) {
+                        return 1.0;
+                    }
+                }
+            }
+        }
+        return 0.0;
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -13984,6 +14072,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    for (int n_queries : {1, 3}) {
+        test_cases.emplace_back(new test_top_k_rows_compact(n_queries));
+    }
+
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)
         test_cases.emplace_back(new test_top_k_mask(type));
@@ -14540,14 +14632,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1}, {3, 3, 1, 9},  GGML_TYPE_BF16, 1, 0, 1, true));
     // dilated kernel, as used by the qwen4exp PLE conv
     test_cases.emplace_back(new test_conv_2d_dw({32, 8, 64, 1}, {3, 3, 1, 64}, GGML_TYPE_BF16, 1, 0, 3, false));
-    test_cases.emplace_back(new test_conv_2d_dw({32, 8, 64, 1}, {3, 3, 1, 64}, GGML_TYPE_F16, 1, 0, 3, false));
-    // one-row images and a 4x1 kernel, the shape of the qwen4exp PLE conv
-    test_cases.emplace_back(new test_conv_2d_dw({41, 1, 64, 2}, {4, 1, 1, 64}, GGML_TYPE_F16, 1, 0, 3, false));
-
     // PLE input has nine history tokens, four taps and independent per-sequence state.
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
         test_cases.emplace_back(new test_conv_2d_dw({26, 1, 64, 2}, {4, 1, 1, 64}, type, 1, 0, 3, false));
     }
+    test_cases.emplace_back(new test_conv_2d_dw({32, 8, 64, 1}, {3, 3, 1, 64}, GGML_TYPE_F16, 1, 0, 3, false));
+    // one-row images and a 4x1 kernel, the shape of the qwen4exp PLE conv
+    test_cases.emplace_back(new test_conv_2d_dw({41, 1, 64, 2}, {4, 1, 1, 64}, GGML_TYPE_F16, 1, 0, 3, false));
     // 5x5 s=1 p=2 d=1 (dedicated HTP kernel)
     test_cases.emplace_back(new test_conv_2d_dw({32, 24, 16, 1}, {5, 5, 1, 16}, GGML_TYPE_F16, 1, 2, 1, false));
     test_cases.emplace_back(new test_conv_2d_dw({33, 17, 9, 2},  {5, 5, 1, 9},  GGML_TYPE_F16, 1, 2, 1, false));
@@ -17488,6 +17579,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(80, 80, 4, {1, 1}, 65, 65, false, false));
     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 65, 65, false, false));
 
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t nb : {1, 4, 64}) {
+            test_cases.emplace_back(new test_flash_attn_ext_bias_vs_dense(nb, type));
+        }
+    }
     // Sliding windows without the sparse hint: circular cache slots, empty splits, and partial blocks.
     for (int64_t gqa : {1, 6}) {
         for (int64_t nb : {1, 4}) {
@@ -17503,12 +17599,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_swa(2, gqa, 2560, 4,  512, 129, true));
     }
     test_cases.emplace_back(new test_flash_attn_ext_swa(2, 6, 2048, 8, 512, 129));
-
-    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
-        for (int64_t nb : {1, 4, 64}) {
-            test_cases.emplace_back(new test_flash_attn_ext_bias_vs_dense(nb, type));
-        }
-    }
 
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
