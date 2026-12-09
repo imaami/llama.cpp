@@ -1224,7 +1224,7 @@ static double check_mtp_masked_rows(llama_model * model, llama_context * ctx_tgt
     cparams.n_ubatch        = llama_n_ubatch(ctx_tgt);
     cparams.n_threads       = 4;
     cparams.n_threads_batch = 4;
-    cparams.n_rs_seq        = 0;
+    cparams.n_rs_seq        = 2; // server requests rollback even when the draft has no recurrent layers
     cparams.ctx_type        = LLAMA_CONTEXT_TYPE_MTP;
     cparams.ctx_other       = ctx_tgt;
     llama_context_ptr ctx_dft(llama_init_from_model(model, cparams));

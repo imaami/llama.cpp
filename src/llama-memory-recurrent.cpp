@@ -25,8 +25,8 @@ llama_memory_recurrent::llama_memory_recurrent(
                      bool   offload,
                  uint32_t   mem_size,
                  uint32_t   n_seq_max,
-                 uint32_t   n_rs_seq,
-                     bool   rs_replay,
+                 uint32_t   n_rs_seq_requested,
+                     bool   rs_replay_requested,
     const layer_filter_cb & filter) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc) {
     const int32_t n_layer = hparams.n_layer();
 
@@ -34,8 +34,8 @@ llama_memory_recurrent::llama_memory_recurrent(
     size = mem_size;
     used = 0;
 
-    this->n_rs_seq  = n_rs_seq;
-    this->rs_replay = rs_replay && n_rs_seq > 0;
+    n_rs_seq  = n_rs_seq_requested;
+    rs_replay = rs_replay_requested && n_rs_seq > 0;
     rs_idx.assign(n_seq_max, 0);
 
     cells.clear();
