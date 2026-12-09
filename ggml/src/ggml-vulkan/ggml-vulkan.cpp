@@ -9849,6 +9849,45 @@ static bool ggml_vk_flash_attn_cm2_bias_stage_shmem_support(const vk_device& dev
     return uint64_t(bias_sh) + iq_shmem + device->coopmat2_reserved_shmem <= device->properties.limits.maxComputeSharedMemorySize;
 }
 
+// A decode-only or fully disabled sparse mode is useful for comparisons.
+static bool ggml_vk_fa_sparse_enabled(bool prefill) {
+    static const bool sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") == nullptr;
+    static const char * const disable_prefill = getenv("GGML_VK_FA_SPARSE_PREFILL_DISABLE");
+    static const bool sparse_prefill = sparse && !(disable_prefill && strcmp(disable_prefill, "0") != 0);
+    return prefill ? sparse_prefill : sparse;
+}
+
+// Skip full F16 staging only when the grouped quantized shader can gather selected
+// rows directly. The scratch planner and recorder must make the same decision.
+bool ggml_vk_fa_direct_sparse_prefill(const vk_device & device, const ggml_tensor * dst) {
+    const auto arch = device->architecture;
+    if (!ggml_vk_fa_sparse_enabled(true) || (arch != AMD_RDNA2 && arch != AMD_RDNA3 && arch != AMD_RDNA4) || device->coopmat2 ||
+        dst->src[5] || ggml_flash_attn_ext_bias_is_indexed(dst)) {
+        return false;
+    }
+
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * v = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    if (!mask || mask->type != GGML_TYPE_F16 || mask->ne[0] != k->ne[1] || mask->ne[2] != 1 ||
+        q->ne[1] <= 8 || q->ne[1] > 512 || q->ne[2] != 16 || k->ne[2] != 2 || v->ne[2] != 2 ||
+        k->ne[0] != 256 || v->ne[0] != 256 || k->type != v->type ||
+        (k->type != GGML_TYPE_Q8_0 && k->type != GGML_TYPE_Q4_0) ||
+        ggml_get_op_params_f32(dst, 1) != 0.0f || ggml_get_op_params_f32(dst, 2) != 0.0f) {
+        return false;
+    }
+    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+    if (n_kv_max <= 0 || k->ne[1] < std::max<int64_t>(8192, 32LL * n_kv_max)) {
+        return false;
+    }
+
+    // Only bypass the staged path when a grouped tile fits on this device.
+    const bool f32acc = !device->fp16 || !ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(dst));
+    const auto params = get_fa_tuning_params(device, 256, 256, 8, k->ne[1], 2, k->type, v->type, f32acc, 8, false);
+    return params.block_rows >= 8;
+}
+
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
@@ -9981,7 +10020,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t cm2_min_reuse = KV >= 8192 ? 4096 : 8192;
     // Query reuse must cover the conversion and synchronization cost.
     const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
-    const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+    const bool direct_sparse_prefill = ggml_vk_fa_direct_sparse_prefill(ctx->device, dst);
+    const bool use_dequant_kv = !direct_sparse_prefill && ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
                                 k_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
@@ -10029,25 +10069,23 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // Sparse mask hint (op_params[4]): compact the <= n_kv_max finite positions and gather only those.
     const int32_t n_kv_max = mask ? ggml_get_op_params_i32(dst, 4) : 0;
-    static const bool disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
     const bool kv_f16 = k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16;
-    const bool sparse_mask = !disable_sparse && !kv_rows && n_kv_max > 0 && nem0 == KV &&
+    const bool sparse_mask = ggml_vk_fa_sparse_enabled(false) && !kv_rows && n_kv_max > 0 && nem0 == KV &&
                              max_bias == 0.0f && logit_softcap == 0.0f;
     // In GQA layout each query token can gather its own selection. Deep prompts amortize the mask compaction.
-    static const char * const prefill_disable = getenv("GGML_VK_FA_SPARSE_PREFILL_DISABLE");
-    static const bool disable_sparse_prefill = prefill_disable && strcmp(prefill_disable, "0") != 0;
-    static const char * const q8_prefill_env = getenv("GGML_VK_FA_SPARSE_Q8_PREFILL");
-    static const bool q8_prefill_enabled = q8_prefill_env && strcmp(q8_prefill_env, "1") == 0;
     // Small prompt batches read quantized K/V directly. Require a larger reduction to offset gather/dequantization.
-    const bool q8_prefill = q8_prefill_enabled && N > 8 && N < 64 && HSK == 256 && HSV == 256 && !bias_indexed &&
+    const bool q8_prefill = N > 8 && N < 64 && HSK == 256 && HSV == 256 && !bias_indexed &&
                             k_type_eff == GGML_TYPE_Q8_0 && v_type_eff == GGML_TYPE_Q8_0 &&
                             (int64_t)KV >= std::max<int64_t>(8192, 32LL * n_kv_max);
     const auto arch = ctx->device->architecture;
-    const bool sparse_prefill = sparse_mask && !disable_sparse_prefill && tuning_params.path != FA_COOPMAT2 &&
+    const bool sparse_prefill = sparse_mask && ggml_vk_fa_sparse_enabled(true) && tuning_params.path != FA_COOPMAT2 &&
                                 (arch == AMD_RDNA2 || arch == AMD_RDNA3 || arch == AMD_RDNA4) &&
                                 ((kv_f16 && (int64_t)KV >= std::max<int64_t>(4096, 6LL * n_kv_max)) || q8_prefill);
 
-    if ((N <= 8 || sparse_prefill) && gqa_group > 1 &&
+    if (direct_sparse_prefill) {
+        gqa_group = qk_ratio;
+    }
+    if ((N <= 8 || sparse_prefill || direct_sparse_prefill) && gqa_group > 1 &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
         tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, gqa_group, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
         // Retuning can shrink the tile to fit in shared memory.

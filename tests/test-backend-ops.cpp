@@ -17523,10 +17523,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 4096, 65, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 512, 0, 1,
                                                     /*causal*/ false, /*offset_views*/ false, /*mask_pad*/ 32));
 
-    // Qwen4 native Q8_0: small prompt batches, noncontiguous selections and partial final KV blocks.
-    for (int64_t nq : {13, 32}) {
-        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 8225, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 257, 0, 1,
-                                                        /*causal*/ false, /*offset_views*/ false, /*mask_pad*/ 64));
+    // Qwen4 sparse prefill: short batches with noncontiguous selections and partial final KV blocks.
+    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        for (int64_t nq : {13, 32}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 8225, nq, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 2, 1, 3}, false, false, 257, 0, 1,
+                                                            /*causal*/ false, /*offset_views*/ false, /*mask_pad*/ 64));
+        }
+    }
+
+    // Qwen4 target and MTP: wider sparse prefill, ragged selected rows including the final partial KV block.
+    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        for (int64_t nq : {64, 128}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 8227, nq, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 2, 1, 3}, false, false, 257, 0, 1,
+                                                            /*causal*/ false, /*offset_views*/ false, /*mask_pad*/ 64));
+        }
     }
 
     // sparse attn (qwen4 shape - gqa 12)

@@ -11,8 +11,8 @@ size_t ggml_vk_scratch_offset(const vk_device & device, size_t nbytes) {
 }
 
 vk_fa_dequant_kv ggml_vk_fa_dequant_kv(const vk_device & device, const ggml_tensor * dst) {
-    // Row-list gathers use shared scratch sized for the logical rows and query batch count.
-    if (dst->src[5]) {
+    // Row lists have their own compact scratch. Direct sparse prefill reads the quantized cache in place.
+    if (dst->src[5] || ggml_vk_fa_direct_sparse_prefill(device, dst)) {
         return {};
     }
     const ggml_tensor * q = dst->src[0];
