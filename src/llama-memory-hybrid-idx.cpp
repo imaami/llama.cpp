@@ -653,7 +653,11 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
         st.generation = 1;
     }
     st.is_new.resize(lay.n_pool_real, 0);
-    st.rep_gen.resize((size_t) kv_size*idx->get_n_stream(), 0);
+    // Within one sequence each pool owns a distinct rep. Other sequences can share those cells after seq_cp.
+    const bool single_owner = ubatch.n_seqs_unq == 1 && lay.seqs[ubatch.seq_id_unq[0]].pools.size() == lay.n_pool_real;
+    if (!single_owner) {
+        st.rep_gen.resize((size_t) kv_size*idx->get_n_stream(), 0);
+    }
 
     std::array<uint32_t, LLAMA_MAX_SEQ> pool_start;
 
@@ -661,10 +665,16 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     // share their pools, whose single pooled row they all read through pool_cells, so the scatter rows stay unique
     auto mark = [&](llama_seq_id s, size_t k) {
         const auto & sq  = lay.seqs[s];
-        const size_t rep = (size_t) sq.strm*kv_size + sq.cells[sq.pools[k] + kpool - 1].second;
-        if (st.rep_gen[rep] != st.generation) {
-            st.rep_gen[rep] = st.generation;
-            st.is_new[pool_start[s] + k] = st.generation;
+        auto & pool_gen = st.is_new[pool_start[s] + k];
+        if (pool_gen != st.generation) {
+            if (!single_owner) {
+                const size_t rep = (size_t) sq.strm*kv_size + sq.cells[sq.pools[k] + kpool - 1].second;
+                if (st.rep_gen[rep] == st.generation) {
+                    return;
+                }
+                st.rep_gen[rep] = st.generation;
+            }
+            pool_gen = st.generation;
             ++st.n_new;
         }
     };
