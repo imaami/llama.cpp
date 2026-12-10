@@ -9,6 +9,7 @@
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
+#define MAT_VEC_FUSION_FLAGS_POST_SCALE 0x80
 
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
 #if defined(A_TYPEV4)

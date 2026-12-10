@@ -45,6 +45,10 @@ layout(binding = 2, std430) readonly buffer P { float data_p[]; };
 layout(binding = 3, std430) readonly buffer C { float data_c[]; };
 layout(binding = 4, std430) writeonly buffer D { float data_d[]; };
 
+layout(binding = 0, std430) readonly buffer X4 { vec4 data_x4[]; };
+layout(binding = 1, std430) readonly buffer R4 { vec4 data_r4[]; };
+layout(binding = 4, std430) writeonly buffer D4 { vec4 data_d4[]; };
+
 const uint hc = 4;
 
 shared float post_s[hc];
@@ -54,44 +58,86 @@ void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint it  = gl_WorkGroupID.y;
 
-    if (tid < hc) {
-        const float p = data_p[p_offset + tid * nbp0 + it * nbp1];
-        post_s[tid] = gate != 0 ? (1.0f / (1.0f + exp(-(p * gate_scale_in)))) * gate_scale_out : p;
+    float pv[hc];
+    if (HAS_COMB == 1) {
+        if (tid < hc) {
+            const float p = data_p[p_offset + tid * nbp0 + it * nbp1];
+            post_s[tid] = gate != 0 ? (1.0f / (1.0f + exp(-(p * gate_scale_in)))) * gate_scale_out : p;
+        }
+        if (tid < hc * hc) {
+            const uint idst = tid & 3;
+            const uint isrc = tid >> 2;
+            comb_s[tid] = data_c[c_offset + idst * nbc0 + isrc * nbc1 + it * nbc2];
+        }
+        barrier();
+        [[unroll]] for (uint ih = 0; ih < hc; ++ih) {
+            pv[ih] = post_s[ih];
+        }
+    } else {
+        [[unroll]] for (uint ih = 0; ih < hc; ++ih) {
+            const float p = data_p[p_offset + ih * nbp0 + it * nbp1];
+            pv[ih] = gate != 0 ? (1.0f / (1.0f + exp(-(p * gate_scale_in)))) * gate_scale_out : p;
+        }
     }
-    if (HAS_COMB == 1 && tid < hc * hc) {
-        const uint idst = tid & 3;
-        const uint isrc = tid >> 2;
-        comb_s[tid] = data_c[c_offset + idst * nbc0 + isrc * nbc1 + it * nbc2];
-    }
-    barrier();
 
-    // After the barrier, so every invocation reaches it.
-    const uint i0 = gl_WorkGroupID.x * BLOCK_SIZE + tid;
-    if (i0 >= n_embd) {
+    const bool aligned4 = ((n_embd | x_offset | r_offset | d_offset | nbx1 | nbr1 | nbr2 | nbd1 | nbd2) & 3u) == 0u &&
+                          nbx0 == 1u && nbr0 == 1u && nbd0 == 1u;
+    if (aligned4) {
+        const uint i4 = gl_WorkGroupID.x * BLOCK_SIZE + tid;
+        if (i4 >= (n_embd >> 2)) {
+            return;
+        }
+        const vec4 xv = data_x4[((x_offset + it * nbx1) >> 2) + i4];
+        const uint rb4 = ((r_offset + it * nbr2) >> 2) + i4;
+        const uint db4 = ((d_offset + it * nbd2) >> 2) + i4;
+        const uint nbr1_4 = nbr1 >> 2;
+        const uint nbd1_4 = nbd1 >> 2;
+
+        if (HAS_COMB == 0) {
+            [[unroll]] for (uint idst = 0; idst < hc; ++idst) {
+                data_d4[db4 + idst * nbd1_4] = fma(xv, vec4(pv[idst]), data_r4[rb4 + idst * nbr1_4]);
+            }
+        } else {
+            vec4 r[hc];
+            [[unroll]] for (uint isrc = 0; isrc < hc; ++isrc) {
+                r[isrc] = data_r4[rb4 + isrc * nbr1_4];
+            }
+            [[unroll]] for (uint idst = 0; idst < hc; ++idst) {
+                vec4 result = xv * pv[idst];
+                [[unroll]] for (uint isrc = 0; isrc < hc; ++isrc) {
+                    result = fma(r[isrc], vec4(comb_s[idst + hc * isrc]), result);
+                }
+                data_d4[db4 + idst * nbd1_4] = result;
+            }
+        }
         return;
     }
 
-    const float xv = data_x[x_offset + i0 * nbx0 + it * nbx1];
-
-    const uint rb = r_offset + i0 * nbr0 + it * nbr2;
-
-    float r[hc];
-    [[unroll]]
-    for (uint isrc = 0; isrc < hc; ++isrc) {
-        r[isrc] = data_r[rb + isrc * nbr1];
-    }
-
-    [[unroll]]
-    for (uint idst = 0; idst < hc; ++idst) {
-        float result = xv * post_s[idst];
-        if (HAS_COMB == 1) {
-            [[unroll]]
-            for (uint isrc = 0; isrc < hc; ++isrc) {
-                result = fma(r[isrc], comb_s[idst + hc * isrc], result);
-            }
-        } else {
-            result += r[idst];
+    const uint base = gl_WorkGroupID.x * (BLOCK_SIZE * 4u);
+    for (uint k = 0; k < 4; ++k) {
+        const uint i0 = base + k * BLOCK_SIZE + tid;
+        if (i0 >= n_embd) {
+            continue;
         }
-        data_d[d_offset + i0 * nbd0 + idst * nbd1 + it * nbd2] = result;
+
+        const float xv = data_x[x_offset + i0 * nbx0 + it * nbx1];
+        const uint rb = r_offset + i0 * nbr0 + it * nbr2;
+
+        float r[hc];
+        [[unroll]] for (uint isrc = 0; isrc < hc; ++isrc) {
+            r[isrc] = data_r[rb + isrc * nbr1];
+        }
+
+        [[unroll]] for (uint idst = 0; idst < hc; ++idst) {
+            float result = xv * pv[idst];
+            if (HAS_COMB == 1) {
+                [[unroll]] for (uint isrc = 0; isrc < hc; ++isrc) {
+                    result = fma(r[isrc], comb_s[idst + hc * isrc], result);
+                }
+            } else {
+                result += r[idst];
+            }
+            data_d[d_offset + i0 * nbd0 + idst * nbd1 + it * nbd2] = result;
+        }
     }
 }

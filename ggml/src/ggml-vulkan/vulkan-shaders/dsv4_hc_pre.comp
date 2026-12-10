@@ -35,41 +35,63 @@ layout(binding = 0, std430) readonly buffer X { float data_x[]; };
 layout(binding = 1, std430) readonly buffer W { float data_w[]; };
 layout(binding = 2, std430) writeonly buffer D { float data_d[]; };
 
-const uint hc = 4;
+layout(binding = 0, std430) readonly buffer X4 { vec4 data_x4[]; };
+layout(binding = 1, std430) readonly buffer W4 { vec4 data_w4[]; };
+layout(binding = 2, std430) writeonly buffer D4 { vec4 data_d4[]; };
 
-shared float w[hc];
+const uint hc = 4;
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint it  = gl_WorkGroupID.y;
 
+    float wv[hc];
     if (GATED == 0) {
-        if (tid < hc) {
-            w[tid] = data_w[w_offset + tid * nbw0 + it * nbw1];
+        [[unroll]] for (uint ih = 0; ih < hc; ++ih) {
+            wv[ih] = data_w[w_offset + ih * nbw0 + it * nbw1];
         }
-        barrier();
     }
 
-    // After the barrier, so every invocation reaches it.
-    const uint i0 = gl_WorkGroupID.x * BLOCK_SIZE + tid;
-    if (i0 >= n_embd) {
+    const bool aligned4 = ((n_embd | x_offset | d_offset | nbx1 | nbx2 | nbd1) & 3u) == 0u &&
+                          nbx0 == 1u && nbd0 == 1u &&
+                          (GATED == 0 || (((w_offset | nbw1 | nbw2) & 3u) == 0u && nbw0 == 1u));
+    if (aligned4) {
+        const uint i4 = gl_WorkGroupID.x * BLOCK_SIZE + tid;
+        if (i4 >= (n_embd >> 2)) {
+            return;
+        }
+        const uint xb4 = ((x_offset + it * nbx2) >> 2) + i4;
+        const uint wb4 = ((w_offset + it * nbw2) >> 2) + i4;
+        const uint nbx1_4 = nbx1 >> 2;
+        const uint nbw1_4 = nbw1 >> 2;
+
+        vec4 result = vec4(0.0f);
+        [[unroll]] for (uint ih = 0; ih < hc; ++ih) {
+            vec4 g = (GATED == 1)
+                ? (1.0f / (1.0f + exp(-data_w4[wb4 + ih * nbw1_4])))
+                : vec4(wv[ih]);
+            result = fma(data_x4[xb4 + ih * nbx1_4], g, result);
+        }
+        data_d4[((d_offset + it * nbd1) >> 2) + i4] = scale * result;
         return;
     }
 
-    const uint xb = x_offset + i0 * nbx0 + it * nbx2;
-    const uint wb = w_offset + i0 * nbw0 + it * nbw2;
-
-    float result = 0.0f;
-    [[unroll]]
-    for (uint ih = 0; ih < hc; ++ih) {
-        float wv;
-        if (GATED == 1) {
-            wv = 1.0f / (1.0f + exp(-data_w[wb + ih * nbw1]));
-        } else {
-            wv = w[ih];
+    const uint base = gl_WorkGroupID.x * (BLOCK_SIZE * 4u);
+    for (uint k = 0; k < 4; ++k) {
+        const uint i0 = base + k * BLOCK_SIZE + tid;
+        if (i0 >= n_embd) {
+            continue;
         }
-        result = fma(data_x[xb + ih * nbx1], wv, result);
-    }
 
-    data_d[d_offset + i0 * nbd0 + it * nbd1] = scale * result;
+        const uint xb = x_offset + i0 * nbx0 + it * nbx2;
+        const uint wb = w_offset + i0 * nbw0 + it * nbw2;
+
+        float result = 0.0f;
+        [[unroll]] for (uint ih = 0; ih < hc; ++ih) {
+            float g = (GATED == 1) ? (1.0f / (1.0f + exp(-data_w[wb + ih * nbw1]))) : wv[ih];
+            result = fma(data_x[xb + ih * nbx1], g, result);
+        }
+
+        data_d[d_offset + i0 * nbd0 + it * nbd1] = scale * result;
+    }
 }

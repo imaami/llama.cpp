@@ -708,7 +708,9 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
             c->s->buffer->buf.waitEvents({ d.ev_go[ev_slot] }, vk::PipelineStageFlagBits::eHost, c->p->q->stage_flags, { from_host }, {}, {});
 
             ctx->do_add_rms_partials = false;
-            ggml_vk_sync_buffers(ctx, c);
+            if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                ggml_vk_sync_buffers(ctx, c);
+            }
             for (size_t j = 0; j < n; j++) {
                 if (j == i) {
                     continue;

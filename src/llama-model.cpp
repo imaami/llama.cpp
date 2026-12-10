@@ -1108,11 +1108,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             int64_t low = 0;
             size_t j = 0;
             for (; j < ud->n_devices - 1; j++) {
-                int64_t high = tensor_split_scan.back() == 0.0f ?
-                    ne_s * (j+1)/ud->n_devices : ne_s * tensor_split_scan[j]/tensor_split_scan.back();
-                if (high % g_s != 0) {
-                    high -= high % g_s;
-                }
+                const double raw_high = tensor_split_scan.back() == 0.0f ?
+                    double(ne_s) * double(j + 1) / double(ud->n_devices) :
+                    double(ne_s) * double(tensor_split_scan[j]) / double(tensor_split_scan.back());
+                int64_t high = std::llround(raw_high / double(g_s)) * g_s;
+                high = std::clamp<int64_t>(high, low, ne_s);
                 split_state.ne[is*ud->n_devices + (j + tc.rotation) % ud->n_devices] = high - low;
                 low = high;
             }

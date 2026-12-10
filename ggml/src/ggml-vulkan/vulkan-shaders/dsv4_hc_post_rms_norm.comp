@@ -1,0 +1,139 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused hc_combine (sigmoid -> scale -> hc_post nocomb) + grouped RMSNorm + gamma mul:
+//   res_hc[i0, ih, it] = x[i0, it] * (gate_scale_out * sigmoid(post[ih, it])) + residual[i0, ih, it]
+//   xn[i0, ih, it]     = rms_norm(res_hc[:, ih, it], eps) * w_norm[i0, ih]
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 64;
+layout(constant_id = 1) const uint NO_SHMEM   = 1;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_embd;
+    uint n_tokens;
+
+    uint nbx1;               // x row stride
+    uint nbr1; uint nbr2;    // residual strides
+    uint nbp0; uint nbp1;    // post strides
+    uint nbd1; uint nbd2;    // res_hc strides
+    uint nbw1;               // w_norm stream stride (0 if broadcast across hc)
+    uint nbn1; uint nbn2;    // xn strides
+
+    uint x_offset;
+    uint r_offset;
+    uint p_offset;
+    uint w_offset;
+    uint d_offset;
+    uint n_offset;
+
+    float gate_scale_out;
+    float eps;
+};
+
+layout(binding = 0, std430) readonly  buffer X4 { vec4  data_x4[]; };
+layout(binding = 1, std430) readonly  buffer R4 { vec4  data_r4[]; };
+layout(binding = 2, std430) readonly  buffer P  { float data_p[];  };
+layout(binding = 3, std430) readonly  buffer W4 { vec4  data_w4[]; };
+layout(binding = 4, std430)           buffer D4 { vec4  data_d4[]; };
+layout(binding = 5, std430) writeonly buffer N4 { vec4  data_n4[]; };
+
+shared float sumsh[BLOCK_SIZE];
+
+float wg_reduce_sum(float sum) {
+    sum = subgroupAdd(sum);
+    if (NO_SHMEM != 0u) {
+        return sum;
+    }
+    if (subgroupElect()) {
+        sumsh[gl_SubgroupID] = sum;
+    }
+    barrier();
+    sum = 0.0f;
+    if (gl_NumSubgroups <= 8u) {
+        [[unroll]] for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+            sum += sumsh[i];
+        }
+    } else {
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+            sum += sumsh[i];
+        }
+        sum = subgroupAdd(sum);
+    }
+    return sum;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ih  = gl_WorkGroupID.x;
+    const uint it  = gl_WorkGroupID.y;
+
+    const float p  = data_p[p_offset + ih * nbp0 + it * nbp1];
+    const float pv = (1.0f / (1.0f + exp(-p))) * gate_scale_out;
+
+    const uint ncols4 = n_embd >> 2;
+    const uint xb4 = (x_offset + it * nbx1) >> 2;
+    const uint rb4 = (r_offset + ih * nbr1 + it * nbr2) >> 2;
+    const uint wb4 = (w_offset + ih * nbw1) >> 2;
+    const uint db4 = (d_offset + ih * nbd1 + it * nbd2) >> 2;
+    const uint nb4 = (n_offset + ih * nbn1 + it * nbn2) >> 2;
+
+    if (ncols4 == 8u * BLOCK_SIZE) {
+        vec4 o[8];
+        float sum = 0.0f;
+        [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+            const uint i = tid + k * BLOCK_SIZE;
+            o[k] = fma(data_x4[xb4 + i], vec4(pv), data_r4[rb4 + i]);
+            data_d4[db4 + i] = o[k];
+            sum += dot(o[k], o[k]);
+        }
+        const float scale = inversesqrt(wg_reduce_sum(sum) / float(n_embd) + eps);
+        [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+            const uint i = tid + k * BLOCK_SIZE;
+            data_n4[nb4 + i] = (scale * o[k]) * data_w4[wb4 + i];
+        }
+        return;
+    }
+
+    if (ncols4 <= 2u * BLOCK_SIZE) {
+        vec4 o0 = vec4(0.0f);
+        vec4 o1 = vec4(0.0f);
+        float sum = 0.0f;
+        if (tid < ncols4) {
+            o0 = fma(data_x4[xb4 + tid], vec4(pv), data_r4[rb4 + tid]);
+            data_d4[db4 + tid] = o0;
+            sum += dot(o0, o0);
+        }
+        const uint tid1 = tid + BLOCK_SIZE;
+        if (tid1 < ncols4) {
+            o1 = fma(data_x4[xb4 + tid1], vec4(pv), data_r4[rb4 + tid1]);
+            data_d4[db4 + tid1] = o1;
+            sum += dot(o1, o1);
+        }
+        const float scale = inversesqrt(wg_reduce_sum(sum) / float(n_embd) + eps);
+        if (tid < ncols4) {
+            data_n4[nb4 + tid] = (scale * o0) * data_w4[wb4 + tid];
+        }
+        if (tid1 < ncols4) {
+            data_n4[nb4 + tid1] = (scale * o1) * data_w4[wb4 + tid1];
+        }
+        return;
+    }
+
+    float sum = 0.0f;
+    for (uint i = tid; i < ncols4; i += BLOCK_SIZE) {
+        const vec4 o = fma(data_x4[xb4 + i], vec4(pv), data_r4[rb4 + i]);
+        data_d4[db4 + i] = o;
+        sum += dot(o, o);
+    }
+
+    const float scale = inversesqrt(wg_reduce_sum(sum) / float(n_embd) + eps);
+    for (uint i = tid; i < ncols4; i += BLOCK_SIZE) {
+        data_n4[nb4 + i] = (scale * data_d4[db4 + i]) * data_w4[wb4 + i];
+    }
+}

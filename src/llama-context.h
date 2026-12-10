@@ -438,6 +438,11 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+    ggml_backend_sched_ptr sched_no_out; // separate MTP scheduler for n_outputs == 0 to avoid rebuild thrashing
+
+    ggml_backend_sched_t get_sched_cur() const {
+        return (sched_no_out && n_outputs == 0) ? sched_no_out.get() : sched.get();
+    }
 
     sched_params sched_params_cur;
 
@@ -486,11 +491,11 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
-    // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
+    // Separate arenas give batches with and without outputs distinct graph cache keys.
     std::array<llm_graph_result_ptr, 2> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
-    llm_graph_result * gf_res_prev_active = nullptr;
+    std::array<bool, 2> gf_res_prev_valid = { false, false };
 
     // Model transforms plus those of any borrowed target tensors.
     std::unique_ptr<llama_hadamard> hdmd;

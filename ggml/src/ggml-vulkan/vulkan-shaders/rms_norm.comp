@@ -51,6 +51,13 @@ layout (binding = 4) readonly buffer E {float data_e[];};
 
 layout (binding = 3) readonly buffer I {uvec2 data_i[];};
 
+#elif !RMS_NORM_SCALE_FUSION && !defined(DATA_A_BF16) && !defined(DATA_D_BF16)
+
+#define RMS_NORM_F32_VEC4 1
+layout (binding = 0) readonly buffer A4 {vec4 data_a_v4[];};
+layout (binding = 1) readonly buffer B4 {vec4 data_b_v4[];};
+layout (binding = 2) writeonly buffer D4 {vec4 data_d_v4[];};
+
 #endif
 
 layout (constant_id = 1) const bool do_multiply = false;
@@ -83,7 +90,9 @@ void rms_norm(uint num_iters) {
     // grid.y/z are clamped to the device workgroup limit, iterate over the excess channels/samples
     for (uint samp = gl_WorkGroupID.z; samp < nsamples; samp += gl_NumWorkGroups.z) {
         for (uint channel = gl_WorkGroupID.y; channel < nchannels; channel += gl_NumWorkGroups.y) {
-            barrier();
+            if (samp != gl_WorkGroupID.z || channel != gl_WorkGroupID.y) {
+                barrier();
+            }
 
             uint32_t a_offset = samp*stride_sample + channel*stride_channel + row*stride_row + get_aoffset();
             uint32_t b_offset = src1_idx(0, row, channel, samp) + get_boffset();
@@ -94,6 +103,55 @@ void rms_norm(uint num_iters) {
             uint32_t d_offset = data_i[channel].x*p.nb21 + row*ncols + get_doffset();
 #else
             uint32_t d_offset = ((samp*nchannels + channel)*nrows + row)*ncols + get_doffset();
+#endif
+
+#if defined(RMS_NORM_F32_VEC4)
+            // Single-pass vec4 register-cached path when one vec4 per thread covers the row (e.g. ncols <= 2048 at BLOCK_SIZE=512).
+            if ((ncols & 3u) == 0u && ncols <= 4u * uint(BLOCK_SIZE) &&
+                (a_offset & 3u) == 0u && (d_offset & 3u) == 0u &&
+                (!do_multiply || (ncols <= p.ne10 && (b_offset & 3u) == 0u))) {
+                const uint ncols4 = ncols >> 2;
+                const vec4 v = tid < ncols4 ? data_a_v4[(a_offset >> 2) + tid] : vec4(0.0f);
+                FLOAT_TYPE sum = dot(v, v);
+#if USE_SUBGROUP_ADD
+                sum = subgroupAdd(sum);
+                if (subgroupElect()) {
+                    sumsh[gl_SubgroupID] = sum;
+                }
+                barrier();
+                sum = FLOAT_TYPE(0.0f);
+                if (gl_NumSubgroups <= 8) {
+                    [[unroll]] for (uint i = 0; i < gl_NumSubgroups; ++i) {
+                        sum += sumsh[i];
+                    }
+                } else {
+                    for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+                        sum += sumsh[i];
+                    }
+                    sum = subgroupAdd(sum);
+                }
+#else
+                sumsh[tid] = sum;
+                barrier();
+                [[unroll]] for (int s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+                    if (tid < s) {
+                        sum += sumsh[tid + s];
+                        sumsh[tid] = sum;
+                    }
+                    barrier();
+                }
+                sum = sumsh[0];
+#endif
+                const FLOAT_TYPE scale = inversesqrt(sum / FLOAT_TYPE(ncols) + FLOAT_TYPE(p.param1));
+                if (tid < ncols4) {
+                    vec4 outv = scale * v;
+                    if (do_multiply) {
+                        outv *= data_b_v4[(b_offset >> 2) + tid];
+                    }
+                    data_d_v4[(d_offset >> 2) + tid] = outv;
+                }
+                continue;
+            }
 #endif
             FLOAT_TYPE sum = FLOAT_TYPE(0.0f); // partial sum for thread in warp
 

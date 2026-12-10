@@ -71,6 +71,7 @@ struct vk_mat_vec_push_constants {
     uint32_t ne12;
     uint32_t broadcast2;
     uint32_t broadcast3;
+    float    post_scale;
 };
 
 struct vk_mat_vec_p021_push_constants {
@@ -273,6 +274,40 @@ struct vk_op_dsv4_hc_post_push_constants {
     uint32_t gate;
     float    gate_scale_in;
     float    gate_scale_out;
+};
+
+struct vk_op_dsv4_hc_post_rms_norm_push_constants {
+    uint32_t n_embd;
+    uint32_t n_tokens;
+
+    uint32_t nbx1;
+    uint32_t nbr1; uint32_t nbr2;
+    uint32_t nbp0; uint32_t nbp1;
+    uint32_t nbd1; uint32_t nbd2;
+    uint32_t nbw1;
+    uint32_t nbn1; uint32_t nbn2;
+
+    uint32_t x_offset;
+    uint32_t r_offset;
+    uint32_t p_offset;
+    uint32_t w_offset;
+    uint32_t d_offset;
+    uint32_t n_offset;
+
+    float    gate_scale_out;
+    float    eps;
+};
+
+struct vk_op_dsv4_hc_pre_q6_k_push_constants {
+    uint32_t n_embd;
+    uint32_t stride_b;
+    uint32_t nbx1;
+    uint32_t nbx2;
+    uint32_t nbd1;
+    uint32_t b_offset;
+    uint32_t x_offset;
+    uint32_t d_offset;
+    float    hc_scale;
 };
 
 struct vk_op_top_k_rows_push_constants {

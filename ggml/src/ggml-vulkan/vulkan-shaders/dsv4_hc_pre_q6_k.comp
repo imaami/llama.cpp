@@ -1,0 +1,125 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#define FLOAT_TYPE float
+#define DATA_A_Q6_K 1
+#include "types.glsl"
+
+// Fused silu(lo) -> mul_mat(w_up[q6_K, k=256, m=4*n_embd]) -> dsv4_hc_pre_gated:
+// 64 threads = 4 slices of 16 lanes processing 4 consecutive output channels i0..i0+3,
+// looping over HC streams ih=0..3 so Q6_K weights, xn, and dst are all coalesced.
+
+layout(constant_id = 0) const uint NUM_COLS = 1;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_embd;
+    uint stride_b;
+    uint nbx1;
+    uint nbx2;
+    uint nbd1;
+    uint b_offset;
+    uint x_offset;
+    uint d_offset;
+    float hc_scale;
+};
+
+layout(binding = 0, std430) readonly  buffer A   { block_q6_K          data_a[]; };
+layout(binding = 0, std430) readonly  buffer A16 { block_q6_K_packed16 data_a_packed16[]; };
+layout(binding = 1, std430) readonly  buffer B   { float               data_b[]; };
+layout(binding = 2, std430) readonly  buffer X   { float               data_x[]; };
+layout(binding = 3, std430) writeonly buffer D   { float               data_d[]; };
+
+shared vec4 s_lo4[NUM_COLS][64];
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint r    = tid >> 4;   // 0..3 (consecutive output channel)
+    const uint itid = tid & 15u;  // 0..15 (lane within Q6_K superblock)
+
+    // Stage silu(lo) once per workgroup into vec4 shared memory.
+    [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+        const uint base_b = b_offset + j * stride_b + tid * 4u;
+        const vec4 x = vec4(data_b[base_b], data_b[base_b + 1u], data_b[base_b + 2u], data_b[base_b + 3u]);
+        s_lo4[j][tid] = x / (vec4(1.0f) + exp(-x));
+    }
+    barrier();
+
+    const uint i0 = gl_WorkGroupID.x * 4u + r;
+
+    const uint v_im = itid / 8u;
+    const uint v_in = itid - 8u * v_im;
+    const uint l0   = 4u * v_in;
+    const uint is   = v_in / 4u;
+
+    const uint ql_offset = 64u * v_im + l0;
+    const uint qh_offset = 32u * v_im + l0;
+    const uint s_offset  =  8u * v_im + is;
+    const uint y_offset4 = (128u * v_im + l0) >> 2;
+
+    float acc_sum[NUM_COLS];
+    [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+        acc_sum[j] = 0.0f;
+    }
+
+    [[unroll]] for (uint ih = 0u; ih < 4u; ++ih) {
+        const uint ib0 = ih * n_embd + i0;
+
+        const uint32_t ql0_u32  = uint32_t(data_a_packed16[ib0].ql[ql_offset / 2u     ]) | (uint32_t(data_a_packed16[ib0].ql[ql_offset / 2u +  1u]) << 16);
+        const uint32_t ql32_u32 = uint32_t(data_a_packed16[ib0].ql[ql_offset / 2u + 16u]) | (uint32_t(data_a_packed16[ib0].ql[ql_offset / 2u + 17u]) << 16);
+        const uint32_t qh_u32   = uint32_t(data_a_packed16[ib0].qh[qh_offset / 2u     ]) | (uint32_t(data_a_packed16[ib0].qh[qh_offset / 2u +  1u]) << 16);
+
+        const uint32_t ql0_lo4  =  ql0_u32       & 0x0F0F0F0Fu;
+        const uint32_t ql0_hi4  = (ql0_u32 >> 4) & 0x0F0F0F0Fu;
+        const uint32_t ql32_lo4 =  ql32_u32       & 0x0F0F0F0Fu;
+        const uint32_t ql32_hi4 = (ql32_u32 >> 4) & 0x0F0F0F0Fu;
+
+        const vec4 q0 = vec4(unpack8(ql0_lo4  | ((qh_u32 & 0x03030303u) << 4))) - 32.0f;
+        const vec4 q1 = vec4(unpack8(ql32_lo4 | ((qh_u32 & 0x0C0C0C0Cu) << 2))) - 32.0f;
+        const vec4 q2 = vec4(unpack8(ql0_hi4  |  (qh_u32 & 0x30303030u)      )) - 32.0f;
+        const vec4 q3 = vec4(unpack8(ql32_hi4 | ((qh_u32 & 0xC0C0C0C0u) >> 2))) - 32.0f;
+
+        const float sc0 = float(data_a[ib0].scales[s_offset]);
+        const float sc2 = float(data_a[ib0].scales[s_offset + 2u]);
+        const float sc4 = float(data_a[ib0].scales[s_offset + 4u]);
+        const float sc6 = float(data_a[ib0].scales[s_offset + 6u]);
+        const float d   = float(data_a[ib0].d);
+
+        [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+            const vec4 by0  = s_lo4[j][y_offset4       ];
+            const vec4 by32 = s_lo4[j][y_offset4 +  8u];
+            const vec4 by64 = s_lo4[j][y_offset4 + 16u];
+            const vec4 by96 = s_lo4[j][y_offset4 + 24u];
+
+            const float sum0 = fma(by0.x,  q0.x, fma(by0.y,  q0.y, fma(by0.z,  q0.z, by0.w  * q0.w)));
+            const float sum1 = fma(by32.x, q1.x, fma(by32.y, q1.y, fma(by32.z, q1.z, by32.w * q1.w)));
+            const float sum2 = fma(by64.x, q2.x, fma(by64.y, q2.y, fma(by64.z, q2.z, by64.w * q2.w)));
+            const float sum3 = fma(by96.x, q3.x, fma(by96.y, q3.y, fma(by96.z, q3.z, by96.w * q3.w)));
+
+            float acc = fma(sum0, sc0, fma(sum1, sc2, fma(sum2, sc4, sum3 * sc6))) * d;
+            acc += subgroupShuffleXor(acc, 8u);
+            acc += subgroupShuffleXor(acc, 4u);
+            acc += subgroupShuffleXor(acc, 2u);
+            acc += subgroupShuffleXor(acc, 1u);
+
+            if (itid == 0u) {
+                const float g = 1.0f / (1.0f + exp(-acc));
+                acc_sum[j] = fma(data_x[x_offset + j * nbx2 + ih * nbx1 + i0], g, acc_sum[j]);
+            }
+        }
+    }
+
+    if (itid == 0u) {
+        [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+            data_d[d_offset + j * nbd1 + i0] = hc_scale * acc_sum[j];
+        }
+    }
+}

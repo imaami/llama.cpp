@@ -658,6 +658,29 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_sigmoid_gate_
     { 2, 2, 1 }, // hc_post->src[2] == scale (post)
 };
 
+// hc_post_sigmoid_gate followed directly by grouped RMSNorm + gamma mul
+static constexpr std::initializer_list<ggml_op> hc_post_sigmoid_gate_rms_norm_mul_pattern {
+    GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL
+};
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_post_sigmoid_gate_rms_norm_mul_edges {
+    { 1, 0, 0 }, // scale->src[0]    == sigmoid
+    { 2, 2, 1 }, // hc_post->src[2]  == scale (post)
+    { 3, 0, 2 }, // rms_norm->src[0] == hc_post
+    { 4, 0, 3 }, // mul->src[0]      == rms_norm
+};
+
+// silu(lo) -> mul_mat(w_up[q6_K, k=256]) -> reshape -> dsv4_hc_pre_gated
+static constexpr std::initializer_list<ggml_op> hc_pre_q6k_gate_pattern {
+    GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE
+};
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_pre_q6k_gate_edges {
+    { 1, 1, 0 }, // gate->src[1]    == silu
+    { 2, 0, 1 }, // reshape->src[0] == gate
+    { 3, 1, 2 }, // hc_pre->src[1]  == reshape
+};
+
 static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
     { 1, 0, 0 }, // reshape->src[0]  == softmax
     { 2, 0, 0 }, // argsort->src[0]  == softmax
@@ -1082,6 +1105,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
+    vk_pipeline pipeline_dsv4_hc_post_rms_norm_f32;
+    static constexpr uint32_t dsv4_hc_pre_q6_k_max_cols = 4;
+    vk_pipeline pipeline_dsv4_hc_pre_q6_k_f32[dsv4_hc_pre_q6_k_max_cols];
     vk_pipeline pipeline_top_k_rows;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
@@ -1269,6 +1295,7 @@ typedef std::vector<vk_submission> vk_sequence;
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
+#define MAT_VEC_FUSION_FLAGS_POST_SCALE 0x80
 
 struct vk_staging_memcpy {
     vk_staging_memcpy(void * _dst, const void * _src, size_t _n) : dst(_dst), src(_src), n(_n) {}
@@ -1483,6 +1510,8 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_hc_post_rms_norm {};
+    bool fused_hc_pre_q6_k {};
     bool fused_fwht_signed {};
     const ggml_tensor * fwht_q8_consumer {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
