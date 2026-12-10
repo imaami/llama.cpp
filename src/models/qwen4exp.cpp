@@ -857,6 +857,36 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 // A negative physical row and a -infinity mask entry denote an invisible or padded cell.
 static constexpr int64_t qsa_row_alignment = 256;
 
+static bool qwen4_dev_is_vulkan(ggml_backend_dev_t dev) {
+    if (!dev) {
+        return false;
+    }
+    if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev)) {
+        return strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0;
+    }
+    if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_META) {
+        return false;
+    }
+    const char * name = ggml_backend_dev_name(dev);
+    if (!name || strncmp(name, "Meta(", 5) != 0) {
+        return false;
+    }
+    const char * p = name + 5;
+    bool has_dev = false;
+    while (*p != '\0' && *p != ')') {
+        if (strncmp(p, "Vulkan", 6) != 0) {
+            return false;
+        }
+        has_dev = true;
+        const char * comma = strchr(p, ',');
+        if (!comma) {
+            break;
+        }
+        p = comma + 1;
+    }
+    return has_dev;
+}
+
 static bool qwen4_vk_can_use_decode_rows(ggml_context * ctx, const llama_model & model,
         const llama_cparams & cparams, const llama_kv_cache_context * cache,
         int il, uint32_t n_head, uint32_t n_tokens, uint32_t n_sel) {
@@ -872,7 +902,7 @@ static bool qwen4_vk_can_use_decode_rows(ggml_context * ctx, const llama_model &
     }
 
     ggml_backend_dev_t dev = model.dev_layer(il);
-    if (!dev || strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "Vulkan") != 0) {
+    if (!qwen4_dev_is_vulkan(dev)) {
         return false;
     }
 

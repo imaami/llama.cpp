@@ -230,6 +230,9 @@ private:
     // The ubatch kpool_st was built for, guards against reads before apply.
     size_t i_kpool = SIZE_MAX;
 
+    uint32_t batch_tokens_total = 0;
+    uint32_t n_kpool_batch_min  = 0;
+
     // Whether this context tracks k-pool states.
     bool kpool_track() const;
 

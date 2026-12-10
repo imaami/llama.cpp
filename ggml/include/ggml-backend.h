@@ -227,6 +227,8 @@ extern "C" {
 
     typedef void   (*ggml_backend_comm_free_t)(void * comm_ctx);
     typedef bool   (*ggml_backend_comm_allreduce_tensor_t)(void * comm_ctx, struct ggml_tensor ** tensors);
+    typedef void   (*ggml_backend_comm_graph_begin_t)(void * comm_ctx);
+    typedef void   (*ggml_backend_comm_graph_end_t)(void * comm_ctx);
 
     // Split buffer type for tensor parallelism (old)
     typedef ggml_backend_buffer_type_t   (*ggml_backend_split_buffer_type_t)(int main_device, const float * tensor_split);

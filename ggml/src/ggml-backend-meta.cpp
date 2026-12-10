@@ -6,18 +6,35 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+
+static inline void meta_cpu_pause() {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#else
+    std::this_thread::yield();
+#endif
+}
 
 struct ggml_backend_meta_device;
 struct ggml_backend_meta_buffer_type;
@@ -131,7 +148,7 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
         /* .async                 = */ true,
         /* .host_buffer           = */ false, // Not implemented.
         /* .buffer_from_host_ptr  = */ false, // Not implemented.
-        /* .events                = */ false, // Not implemented.
+        /* .events                = */ true,
         /* .mmap_support          = */ true,
         /* .fast_async_host_input = */ false,
     };
@@ -185,6 +202,50 @@ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_
     return true;
 }
 
+struct ggml_backend_meta_event_context {
+    std::vector<ggml_backend_event_t> simple_events;
+};
+
+static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_t dev) {
+    GGML_ASSERT(ggml_backend_dev_is_meta(dev));
+    const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
+    auto * ctx = new ggml_backend_meta_event_context;
+    ctx->simple_events.reserve(meta_dev_ctx->simple_devs.size());
+    for (ggml_backend_dev_t simple_dev : meta_dev_ctx->simple_devs) {
+        ggml_backend_event_t ev = ggml_backend_event_new(simple_dev);
+        if (!ev) {
+            for (ggml_backend_event_t e : ctx->simple_events) {
+                ggml_backend_event_free(e);
+            }
+            delete ctx;
+            return nullptr;
+        }
+        ctx->simple_events.push_back(ev);
+    }
+    return new ggml_backend_event {
+        /* .device  = */ dev,
+        /* .context = */ ctx,
+    };
+}
+
+static void ggml_backend_meta_device_event_free(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+    GGML_ASSERT(ggml_backend_dev_is_meta(dev));
+    auto * ctx = (ggml_backend_meta_event_context *) event->context;
+    for (ggml_backend_event_t e : ctx->simple_events) {
+        ggml_backend_event_free(e);
+    }
+    delete ctx;
+    delete event;
+}
+
+static void ggml_backend_meta_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+    GGML_ASSERT(ggml_backend_dev_is_meta(dev));
+    auto * ctx = (ggml_backend_meta_event_context *) event->context;
+    for (ggml_backend_event_t e : ctx->simple_events) {
+        ggml_backend_event_synchronize(e);
+    }
+}
+
 static const ggml_backend_device_i ggml_backend_meta_device_iface = {
     /* .get_name             = */ ggml_backend_meta_device_get_name,
     /* .get_description      = */ ggml_backend_meta_device_get_description,
@@ -198,9 +259,9 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
     /* .supports_op          = */ ggml_backend_meta_device_supports_op,
     /* .supports_buft        = */ ggml_backend_meta_device_supports_buft,
     /* .offload_op           = */ nullptr,
-    /* .event_new            = */ nullptr,
-    /* .event_free           = */ nullptr,
-    /* .event_synchronize    = */ nullptr,
+    /* .event_new            = */ ggml_backend_meta_device_event_new,
+    /* .event_free           = */ ggml_backend_meta_device_event_free,
+    /* .event_synchronize    = */ ggml_backend_meta_device_event_synchronize,
 };
 
 static bool ggml_backend_dev_is_meta(ggml_backend_dev_t dev) {
@@ -737,9 +798,6 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 return {GGML_BACKEND_SPLIT_AXIS_1, {0}, {uint32_t(v->ne[1] / q->ne[1])}, 1};
             }
         }
-        if (ggml_is_contiguous(tensor) && ggml_is_contiguous(tensor->src[0])) {
-            return handle_reshape(src_ss);
-        }
         const int axis = src_ss[0].axis;
         {
             // Keep the split axis when strides match; reshape is ambiguous across singleton dimensions.
@@ -754,7 +812,15 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 }
             }
             if (all_strides_the_same) {
-                return src_ss[0];
+                ggml_backend_meta_split_state ret = src_ss[0];
+                if (axis >= 0 && axis < GGML_MAX_DIMS && ret.n_segments == 1 && ret.nr[0] > 1 &&
+                        tensor->ne[axis] != tensor->src[0]->ne[axis]) {
+                    const int64_t seg_ne = tensor->src[0]->ne[axis] / ret.nr[0];
+                    if (seg_ne > 0 && tensor->ne[axis] % seg_ne == 0) {
+                        ret.nr[0] = uint32_t(tensor->ne[axis] / seg_ne);
+                    }
+                }
+                return ret;
             }
         }
         if (ggml_is_contiguous(tensor) && ggml_is_contiguous(tensor->src[0])) {
@@ -763,7 +829,14 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         if (!ggml_is_permuted(tensor) && !ggml_is_permuted(tensor->src[0]) && axis >= 0 && axis < GGML_MAX_DIMS-1) {
             for (int dim = 0; dim < GGML_MAX_DIMS-1; dim++) {
                 if (tensor->nb[dim+1] == tensor->src[0]->nb[axis+1]) {
-                    return {ggml_backend_meta_split_axis(dim), {0}, {1}, 1};
+                    uint32_t nr = 1;
+                    if (dim == axis && src_ss[0].n_segments == 1 && src_ss[0].nr[0] > 1) {
+                        const int64_t seg_ne = tensor->src[0]->ne[axis] / src_ss[0].nr[0];
+                        if (seg_ne > 0 && tensor->ne[dim] % seg_ne == 0) {
+                            nr = uint32_t(tensor->ne[dim] / seg_ne);
+                        }
+                    }
+                    return {ggml_backend_meta_split_axis(dim), {0}, {nr}, 1};
                 }
             }
             GGML_ABORT("fatal error");
@@ -2072,8 +2145,24 @@ struct ggml_backend_meta_context {
     size_t                      n_subgraphs   = 0;
     uint64_t                    uid           = 0;
 
-    void *                               comm_ctx       = nullptr;
-    ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
+    struct record_worker {
+        std::atomic<uint64_t>   gen{ 0 };
+        std::atomic<uint64_t>   done{ 0 };
+        std::atomic<bool>       stop{ false };
+        std::atomic<bool>       sleeping{ false };
+        std::mutex              mutex;
+        std::condition_variable cv;
+        ggml_backend_t          backend = nullptr;
+        ggml_cgraph *           cgraph  = nullptr;
+        ggml_status             status  = GGML_STATUS_SUCCESS;
+        std::thread             thread;
+    };
+    std::vector<std::unique_ptr<record_worker>> record_workers;
+
+    void *                               comm_ctx         = nullptr;
+    ggml_backend_comm_allreduce_tensor_t comm_allreduce   = nullptr;
+    ggml_backend_comm_graph_begin_t      comm_graph_begin = nullptr;
+    ggml_backend_comm_graph_end_t        comm_graph_end   = nullptr;
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
@@ -2101,14 +2190,72 @@ struct ggml_backend_meta_context {
             }
         }
         if (comm_ctx != nullptr) {
+            ggml_backend_reg_t comm_reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0]));
             comm_allreduce = (ggml_backend_comm_allreduce_tensor_t)
-                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
-                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
+                ggml_backend_reg_get_proc_address(comm_reg, "ggml_backend_comm_allreduce_tensor");
             GGML_ASSERT(comm_allreduce != nullptr);
+            comm_graph_begin = (ggml_backend_comm_graph_begin_t)
+                ggml_backend_reg_get_proc_address(comm_reg, "ggml_backend_comm_graph_begin");
+            comm_graph_end = (ggml_backend_comm_graph_end_t)
+                ggml_backend_reg_get_proc_address(comm_reg, "ggml_backend_comm_graph_end");
+
+            const char * par_env = getenv("GGML_META_PARALLEL_RECORD");
+            const bool enable_par = !par_env || atoi(par_env) != 0;
+            if (enable_par && n_devs > 1 && comm_graph_begin != nullptr) {
+                record_workers.reserve(n_devs - 1);
+                for (size_t j = 1; j < n_devs; j++) {
+                    auto w = std::make_unique<record_worker>();
+                    w->backend = simple_backends[j];
+                    record_worker * wp = w.get();
+                    w->thread = std::thread([wp]() {
+                        uint64_t seen = 0;
+                        for (;;) {
+                            const uint64_t next = seen + 1;
+                            const auto t0 = std::chrono::steady_clock::now();
+                            uint32_t polls = 0;
+                            while (wp->gen.load(std::memory_order_acquire) < next) {
+                                if (wp->stop.load(std::memory_order_relaxed)) {
+                                    return;
+                                }
+                                if ((++polls & 31u) != 0 || std::chrono::steady_clock::now() - t0 < std::chrono::microseconds(2000)) {
+                                    meta_cpu_pause();
+                                    continue;
+                                }
+                                wp->sleeping.store(true, std::memory_order_seq_cst);
+                                if (wp->gen.load(std::memory_order_seq_cst) < next && !wp->stop.load(std::memory_order_seq_cst)) {
+                                    std::unique_lock<std::mutex> lock(wp->mutex);
+                                    wp->cv.wait(lock, [&] {
+                                        return wp->gen.load(std::memory_order_acquire) >= next || wp->stop.load(std::memory_order_acquire);
+                                    });
+                                }
+                                wp->sleeping.store(false, std::memory_order_relaxed);
+                            }
+                            if (wp->stop.load(std::memory_order_acquire)) {
+                                return;
+                            }
+                            seen = next;
+                            wp->status = ggml_backend_graph_compute_async(wp->backend, wp->cgraph);
+                            wp->done.store(seen, std::memory_order_release);
+                        }
+                    });
+                    record_workers.push_back(std::move(w));
+                }
+            }
         }
     }
 
     ~ggml_backend_meta_context() {
+        for (auto & w : record_workers) {
+            {
+                std::lock_guard<std::mutex> lock(w->mutex);
+                w->stop.store(true, std::memory_order_seq_cst);
+            }
+            w->cv.notify_all();
+            if (w->thread.joinable()) {
+                w->thread.join();
+            }
+        }
+        record_workers.clear();
         if (comm_ctx != nullptr) {
             ggml_backend_comm_free_t comm_free = (ggml_backend_comm_free_t) ggml_backend_reg_get_proc_address(
                 ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_configs[0].backend)), "ggml_backend_comm_free");
@@ -2729,12 +2876,56 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     };
 
 
+    struct comm_graph_guard {
+        ggml_backend_meta_context * ctx;
+        ~comm_graph_guard() {
+            if (ctx->comm_ctx && ctx->comm_graph_end) {
+                ctx->comm_graph_end(ctx->comm_ctx);
+            }
+        }
+    };
+    if (backend_ctx->comm_ctx && backend_ctx->comm_graph_begin) {
+        backend_ctx->comm_graph_begin(backend_ctx->comm_ctx);
+    }
+    comm_graph_guard comm_guard{ backend_ctx };
+
+    // Record steady-state reused subgraphs in parallel across devices; rebuilt graphs stay serial so buffer preallocations never race.
+    const bool parallel_record = !needs_rebuild && !backend_ctx->record_workers.empty() && cgraph->n_nodes >= 256;
+
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
-        for (size_t j = 0; j < n_backends; j++) {
-            auto & bcj = backend_ctx->backend_configs[j];
-            const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[i].cgraph_main);
+        if (parallel_record) {
+            const uint64_t target_gen = backend_ctx->record_workers[0]->gen.load(std::memory_order_relaxed) + 1;
+            for (size_t j = 1; j < n_backends; j++) {
+                auto & w = backend_ctx->record_workers[j - 1];
+                w->cgraph = backend_ctx->backend_configs[j].cgraphs[i].cgraph_main;
+                w->gen.store(target_gen, std::memory_order_seq_cst);
+                if (w->sleeping.load(std::memory_order_seq_cst)) {
+                    std::lock_guard<std::mutex> lock(w->mutex);
+                    w->cv.notify_one();
+                }
+            }
+            ggml_status status = ggml_backend_graph_compute_async(
+                backend_ctx->backend_configs[0].backend,
+                backend_ctx->backend_configs[0].cgraphs[i].cgraph_main);
+            for (size_t j = 1; j < n_backends; j++) {
+                auto & w = backend_ctx->record_workers[j - 1];
+                while (w->done.load(std::memory_order_acquire) < target_gen) {
+                    meta_cpu_pause();
+                }
+                if (status == GGML_STATUS_SUCCESS && w->status != GGML_STATUS_SUCCESS) {
+                    status = w->status;
+                }
+            }
             if (status != GGML_STATUS_SUCCESS) {
                 return status;
+            }
+        } else {
+            for (size_t j = 0; j < n_backends; j++) {
+                auto & bcj = backend_ctx->backend_configs[j];
+                const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[i].cgraph_main);
+                if (status != GGML_STATUS_SUCCESS) {
+                    return status;
+                }
             }
         }
 
@@ -2762,6 +2953,26 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     return GGML_STATUS_SUCCESS;
 }
 
+static void ggml_backend_meta_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
+    GGML_ASSERT(ggml_backend_is_meta(backend));
+    const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    auto * ctx = (ggml_backend_meta_event_context *) event->context;
+    GGML_ASSERT(ctx->simple_events.size() == n_backends);
+    for (size_t i = 0; i < n_backends; i++) {
+        ggml_backend_event_record(ctx->simple_events[i], ggml_backend_meta_simple_backend(backend, i));
+    }
+}
+
+static void ggml_backend_meta_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
+    GGML_ASSERT(ggml_backend_is_meta(backend));
+    const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    auto * ctx = (ggml_backend_meta_event_context *) event->context;
+    GGML_ASSERT(ctx->simple_events.size() == n_backends);
+    for (size_t i = 0; i < n_backends; i++) {
+        ggml_backend_event_wait(ggml_backend_meta_simple_backend(backend, i), ctx->simple_events[i]);
+    }
+}
+
 static const ggml_backend_i ggml_backend_meta_i = {
     /* .get_name                = */ ggml_backend_meta_get_name,
     /* .free                    = */ ggml_backend_meta_free,
@@ -2776,8 +2987,8 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .graph_plan_update       = */ nullptr,
     /* .graph_plan_compute      = */ nullptr,
     /* .graph_compute           = */ ggml_backend_meta_graph_compute,
-    /* .event_record            = */ nullptr,
-    /* .event_wait              = */ nullptr,
+    /* .event_record            = */ ggml_backend_meta_event_record,
+    /* .event_wait              = */ ggml_backend_meta_event_wait,
     /* .graph_optimize          = */ nullptr,
 };
 

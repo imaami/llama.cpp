@@ -293,6 +293,9 @@ ggml_backend_reg_t ggml_backend_vk_reg();
 void * ggml_backend_vk_comm_init(ggml_backend_t * backends, size_t n_backends);
 void ggml_backend_vk_comm_free(void * comm_ctx);
 bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tensors);
+void ggml_backend_vk_comm_graph_begin(void * comm_ctx);
+void ggml_backend_vk_comm_graph_end(void * comm_ctx);
+void ggml_vk_comm_flush(void * comm_ctx);
 #endif
 
 // debug

@@ -1332,6 +1332,29 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     return result;
 }
 
+uint32_t llama_kv_cache::get_n_kv_batch(const slot_info_vec_t & sinfos) const {
+    uint32_t max_cell_p1 = 0;
+    uint32_t max_size    = 0;
+
+    for (const auto & sinfo : sinfos) {
+        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+            const auto & cells = v_cells[sinfo.strm[s]];
+            max_size    = std::max(max_size, cells.size());
+            max_cell_p1 = std::max(max_cell_p1, cells.used_max_p1());
+            for (uint32_t idx : sinfo.idxs[s]) {
+                max_cell_p1 = std::max(max_cell_p1, idx + 1);
+            }
+        }
+    }
+
+    if (max_size == 0) {
+        return 0;
+    }
+
+    const uint32_t n_pad = max_cell_p1 > 2048 ? 4096 : 256;
+    return std::min(max_size, std::max<uint32_t>(256, GGML_PAD(max_cell_p1, n_pad)));
+}
+
 uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
     if (ubatch.n_seqs_unq == 1) {
         return 1;
@@ -3422,6 +3445,10 @@ llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv,
         llama_kv_cache::slot_info_vec_t sinfos,
         std::vector<llama_ubatch> ubatches) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), sinfos(std::move(sinfos)), ubatches(std::move(ubatches)) {
+    // keep n_kv stable across ubatches of a multi-ubatch batch to allow graph reuse and pipeline parallelism
+    if (this->ubatches.size() > 1) {
+        n_kv_batch_min = kv->get_n_kv_batch(this->sinfos);
+    }
 }
 
 llama_kv_cache_context::~llama_kv_cache_context() = default;
@@ -3447,7 +3474,7 @@ bool llama_kv_cache_context::apply() {
     }
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
-    n_kv      = kv->get_n_kv(sinfos[i_cur]);
+    n_kv      = std::max(kv->get_n_kv(sinfos[i_cur]), n_kv_batch_min);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
 
     return true;
